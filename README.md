@@ -9,7 +9,7 @@ npx --yes npm@12.2.3 ci
 npm run dev
 ```
 
-Open [Roastbook](http://127.0.0.1:5184/). Stay on the same browser and address to keep using the same journal. For a static build use `npm run build` and serve `dist/` at the site root. Use `npm test` to run the inventory and log import tests.
+Open [Roastbook](http://127.0.0.1:5184/). Stay on the same browser and address to keep using the same journal. For a static build use `npm run build` and serve `dist/` at the site root. For GitHub Pages, [pages.yml](.github/workflows/pages.yml) tests, builds from `main` using the configured Pages base path, and deploys `dist/`. Use `npm test` to run the inventory and log import tests.
 
 ## Using the journal
 

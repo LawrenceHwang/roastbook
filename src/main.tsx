@@ -692,7 +692,12 @@ function App() {
       <header>
         <div className="container mast">
           <a className="brand" href="#overview">
-            <img src="/bean.svg" width="36" height="36" alt="" />
+            <img
+              src={`${import.meta.env.BASE_URL}bean.svg`}
+              width="36"
+              height="36"
+              alt=""
+            />
             Roastbook
           </a>
           <nav>
