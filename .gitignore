@@ -1,0 +1,28 @@
+node_modules/
+dist/
+.DS_Store
+*.local
+
+# Private journals, roaster data and local exports
+roastbook*.json
+roasts.json
+*.klog
+*.kpro
+*.csv
+*.sqlite*
+*.db
+*.bak
+backups/
+private/
+local-data/
+*.log
+
+# Machine-specific configuration and secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+.idea/
+.vscode/
+coverage/

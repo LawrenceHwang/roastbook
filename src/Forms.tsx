@@ -1,0 +1,836 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  X,
+  Upload,
+  Download,
+  Trash2,
+  Pencil,
+  Coffee,
+  ArrowRight,
+} from "lucide-react";
+import {
+  round,
+  add,
+  daily,
+  fmt,
+  loss,
+  num,
+  output,
+  readyOn,
+  schema,
+  stock,
+  sum,
+  time,
+  updatePlan,
+  weight,
+  type State,
+  type Roast,
+  type Lot,
+  type Delivery,
+  type Plan,
+  type Simulation,
+} from "./model";
+import { parseKlog } from "./klog";
+import { Curve } from "./Charts";
+
+type Field = { label: string; children: ReactNode; wide?: boolean };
+export function Label({ label, children, wide }: Field) {
+  return (
+    <label className={wide ? "wide" : ""}>
+      {label}
+      {children}
+    </label>
+  );
+}
+type Numeric = {
+  label: string;
+  value: number;
+  onChange: (n: number) => void;
+  min?: number;
+  max?: number;
+  step?: number;
+};
+export function NumberBox({
+  label,
+  value,
+  onChange,
+  min = 0,
+  max = 1000000,
+  step = 0.1,
+}: Numeric) {
+  return (
+    <Label label={label}>
+      <input
+        type="number"
+        min={min}
+        max={max}
+        step={step}
+        required
+        value={Number.isNaN(value) ? "" : value}
+        onChange={(e) => onChange(e.target.valueAsNumber)}
+      />
+    </Label>
+  );
+}
+export function Lots({
+  s,
+  value,
+  set,
+}: {
+  s: State;
+  value: string;
+  set: (id: string) => void;
+}) {
+  return (
+    <Label label="Coffee lot" wide>
+      <select value={value} onChange={(e) => set(e.target.value)}>
+        {s.lots.map((l) => (
+          <option key={l.id} value={l.id}>
+            {l.name} · {l.process}
+          </option>
+        ))}
+      </select>
+    </Label>
+  );
+}
+export function PlanFields({
+  s,
+  p,
+  set,
+}: {
+  s: State;
+  p: Plan;
+  set: (p: Plan) => void;
+}) {
+  const change = (id: keyof Plan) => (n: number) => set({ ...p, [id]: n });
+  return (
+    <>
+      <h3>Daily consumption</h3>
+      <div className="fields">
+        <NumberBox
+          label="First brew (g)"
+          value={p.morning}
+          onChange={change("morning")}
+        />
+        <NumberBox
+          label="Second brew (g)"
+          value={p.afternoon}
+          onChange={change("afternoon")}
+        />
+      </div>
+      <h3>Roast settings</h3>
+      <div className="fields">
+        <Lots s={s} value={p.lot} set={(lot) => set({ ...p, lot })} />
+        <NumberBox
+          label="Green per batch (g)"
+          value={p.green}
+          min={0.1}
+          onChange={change("green")}
+        />
+        <NumberBox
+          label="Weight loss (%)"
+          value={p.loss}
+          max={99}
+          step={0.001}
+          onChange={change("loss")}
+        />
+        <NumberBox
+          label="Rest (days)"
+          min={0}
+          max={90}
+          step={1}
+          value={p.rest}
+          onChange={change("rest")}
+        />
+        <NumberBox
+          label="Restock lead (days)"
+          min={0}
+          max={365}
+          step={1}
+          value={p.lead}
+          onChange={change("lead")}
+        />
+      </div>
+      <h3>Weekly batches</h3>
+      <div className="week">
+        {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d, i) => {
+          const j = (i + 1) % 7;
+          return (
+            <Label label={d} key={d}>
+              <input
+                type="number"
+                min={0}
+                max={20}
+                step={1}
+                required
+                value={Number.isNaN(p.days[j]) ? "" : p.days[j]}
+                onChange={(e) =>
+                  set({
+                    ...p,
+                    days: p.days.map((n, k) =>
+                      k === j ? e.target.valueAsNumber : n,
+                    ),
+                  })
+                }
+              />
+            </Label>
+          );
+        })}
+      </div>
+      <div className="summary">
+        {Number.isFinite(sum(p.days) * output(p) + daily(p)) && (
+          <>
+            {weight(sum(p.days) * output(p))} roasted · {weight(7 * daily(p))}{" "}
+            needed per week
+          </>
+        )}
+      </div>
+    </>
+  );
+}
+export type Panel =
+  | { kind: "roast" | "details"; roast?: Roast }
+  | { kind: "beans"; lot?: Lot }
+  | { kind: "delivery"; lot?: Lot; entry?: Delivery }
+  | { kind: "use" | "settings" | "plan" };
+type Props = {
+  demo: boolean;
+  s: State;
+  today: string;
+  sim: Simulation;
+  panel: Panel;
+  open: (p: Panel | null) => void;
+  save: (s: State, message: string) => void;
+};
+const parseTime = (t: string) => {
+  if (!t.trim()) return 0;
+  if (!/^\d{1,3}:[0-5]\d$/.test(t))
+    throw Error("Enter times as minutes and seconds, for example 5:49.");
+  const [m, s] = t.split(":").map(Number);
+  return 60 * m + s;
+};
+export default function Forms({
+  demo,
+  s,
+  today,
+  sim,
+  panel,
+  open,
+  save,
+}: Props) {
+  const existing =
+    panel.kind === "roast" || panel.kind === "details"
+      ? panel.roast
+      : undefined;
+  const editing = panel.kind === "beans" ? panel.lot : undefined;
+  const delivery = panel.kind === "delivery" ? panel.entry : undefined;
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState<{
+    label: string;
+    action: () => void;
+  }>();
+  const [p, setP] = useState(s.plan);
+  const [lot, setLot] = useState<Lot>(
+    editing ?? {
+      id: crypto.randomUUID(),
+      name: "",
+      process: "Washed",
+      opening: 0,
+    },
+  );
+  const [onHand, setOnHand] = useState<number>(
+    editing ? (stock(s, editing) ?? NaN) : NaN,
+  );
+  const [entry, setEntry] = useState<Delivery>(
+    delivery ?? {
+      id: crypto.randomUUID(),
+      amount: 1000,
+      date: today,
+      lot: panel.kind === "delivery" && panel.lot ? panel.lot.id : p.lot,
+    },
+  );
+  const [date, setDate] = useState(today);
+  const [use, setUse] = useState(s.usage[today] ?? daily(p));
+  const [r, setR] = useState<Roast>(
+    existing ?? {
+      id: Math.max(0, ...s.roasts.map((r) => r.id)) + 1,
+      lot: p.lot,
+      green: p.green,
+      out: NaN,
+      date: today,
+      profile: s.roasts.at(-1)?.profile ?? "Standard",
+      level: s.roasts.at(-1)?.level ?? 2,
+      notes: "",
+      duration: 0,
+      crack: 0,
+      rest: p.rest,
+      curve: [],
+    },
+  );
+  const [crack, setCrack] = useState(r.crack ? time(r.crack) : "");
+  const [end, setEnd] = useState(r.duration ? time(r.duration) : "");
+  const [imported, setImported] = useState("");
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const d = ref.current!;
+    d.showModal();
+    return () => d.close();
+  }, []);
+  const close = () => open(null);
+  const commit = (next: State, msg: string) => {
+    const result = schema.safeParse(next);
+    if (!result.success)
+      throw Error("Check the dates, values and required fields.");
+    save(result.data, msg);
+  };
+  const chooseFile = async (file?: File) => {
+    if (!file) return;
+    setError("");
+    try {
+      if (file.size > 15000000) throw Error("Choose a file under 15 MB.");
+      const raw = await file.text();
+      if (panel.kind === "settings") {
+        const restored = schema.parse(JSON.parse(raw));
+        if (
+          [...restored.roasts, ...restored.deliveries].some(
+            (a) => a.date > today,
+          ) ||
+          restored.start > today
+        )
+          throw Error("Future dates");
+        setPending({
+          label:
+            "Replace local data with " +
+            restored.roasts.length +
+            " roasts and " +
+            restored.lots.length +
+            " lots?",
+          action: () => commit(restored, "Backup restored"),
+        });
+      } else {
+        const data = parseKlog(raw);
+        setR({ ...r, ...data });
+        setCrack(data.crack ? time(data.crack) : "");
+        setEnd(time(data.duration));
+        setImported(file.name);
+      }
+    } catch {
+      setError(
+        panel.kind === "settings"
+          ? "Select a valid Roastbook JSON backup without future entries."
+          : "Could not read this log. Choose a completed Kaffelogic .klog file.",
+      );
+    }
+  };
+  const inputFile = (backup = false) =>
+    demo ? null : (
+      <label className="outline file">
+        <Upload />
+        {backup ? "Restore backup" : "Import .klog"}
+        <input
+          type="file"
+          accept={backup ? ".json" : ".klog"}
+          onChange={(e) => {
+            chooseFile(e.target.files?.[0]);
+            e.target.value = "";
+          }}
+        />
+      </label>
+    );
+  const confirmRemove = (label: string, action: () => void) => (
+    <button
+      type="button"
+      className="link danger"
+      onClick={() => setPending({ label, action })}
+    >
+      <Trash2 /> Delete
+    </button>
+  );
+  const dateField = (
+    value: string,
+    set: (v: string) => void,
+    label = "Date",
+    min = "1900-01-01",
+  ) => (
+    <Label label={label}>
+      <input
+        type="date"
+        min={min}
+        max={today}
+        value={value}
+        required
+        onChange={(e) => set(e.target.value)}
+      />
+    </Label>
+  );
+  let title = "",
+    body: ReactNode = null,
+    submit = "",
+    remove: ReactNode = null,
+    action = () => {};
+  switch (panel.kind) {
+    case "plan":
+      title = "Edit plan";
+      submit = "Save plan";
+      body = <PlanFields s={s} p={p} set={setP} />;
+      action = () => commit(updatePlan(s, p, today), "Plan updated");
+      break;
+    case "use":
+      title = "Log consumption";
+      submit = "Save consumption";
+      body = (
+        <>
+          <p>
+            Enter the total used for this day. This replaces the{" "}
+            {weight(daily(p))} daily estimate. Enter 0 for a day off.
+          </p>
+          <div className="fields">
+            {dateField(
+              date,
+              (d) => {
+                setDate(d);
+                setUse(s.usage[d] ?? daily(p));
+              },
+              "Date",
+              s.start,
+            )}
+            <NumberBox label="Coffee used (g)" value={use} onChange={setUse} />
+          </div>
+          <small>
+            Ready batches are used oldest first. Any excess is counted as coffee
+            from outside the log.
+          </small>
+        </>
+      );
+      if (s.usage[date] !== undefined)
+        remove = (
+          <button
+            type="button"
+            className="link"
+            onClick={() => {
+              const usage = { ...s.usage };
+              delete usage[date];
+              commit({ ...s, usage }, "Daily estimate restored");
+            }}
+          >
+            Use estimate
+          </button>
+        );
+      action = () =>
+        commit(
+          { ...s, usage: { ...s.usage, [date]: use } },
+          "Consumption saved",
+        );
+      break;
+    case "delivery":
+      title = delivery ? "Edit restock" : "Restock beans";
+      submit = delivery ? "Save changes" : "Add stock";
+      body = (
+        <>
+          <p>
+            Enter the green beans received. This amount is added to the current
+            balance.
+          </p>
+          <div className="fields">
+            <Lots
+              s={s}
+              value={entry.lot}
+              set={(lot) => setEntry({ ...entry, lot })}
+            />
+            {dateField(
+              entry.date,
+              (date) => setEntry({ ...entry, date }),
+              "Received",
+            )}
+            <NumberBox
+              label="Added weight (g)"
+              min={0.1}
+              value={entry.amount}
+              onChange={(amount) => setEntry({ ...entry, amount })}
+            />
+          </div>
+          {s.lots.find((l) => l.id === entry.lot)?.opening === null && (
+            <small>
+              Opening stock is unset. This delivery will start the balance at{" "}
+              {weight(entry.amount || 0)}.
+            </small>
+          )}
+        </>
+      );
+      if (delivery)
+        remove = confirmRemove(
+          "Delete this restock and subtract it from inventory?",
+          () =>
+            commit(
+              {
+                ...s,
+                deliveries: s.deliveries.filter((e) => e.id !== entry.id),
+              },
+              "Restock deleted",
+            ),
+        );
+      action = () =>
+        commit(
+          {
+            ...s,
+            lots: s.lots.map((l) =>
+              l.id === entry.lot && l.opening === null
+                ? { ...l, opening: -stock(s, { ...l, opening: 0 })! }
+                : l,
+            ),
+            deliveries: [
+              ...s.deliveries.filter((e) => e.id !== entry.id),
+              entry,
+            ],
+          },
+          "Inventory updated",
+        );
+      break;
+    case "beans":
+      title = editing ? "Edit coffee lot" : "New coffee lot";
+      submit = editing ? "Save lot" : "Add lot";
+      body = (
+        <>
+          <div className="fields">
+            <Label label="Coffee name" wide>
+              <input
+                required
+                maxLength={150}
+                value={lot.name}
+                placeholder="e.g. Ethiopia Guji"
+                onChange={(e) => setLot({ ...lot, name: e.target.value })}
+              />
+            </Label>
+            <Label label="Process">
+              <input
+                required
+                maxLength={150}
+                value={lot.process}
+                onChange={(e) => setLot({ ...lot, process: e.target.value })}
+              />
+            </Label>
+            <NumberBox
+              label="On hand now (g)"
+              value={onHand}
+              onChange={setOnHand}
+            />
+          </div>
+          <small>
+            Use the weight left after all logged roasts. New roasts will
+            automatically deduct their green weight.
+          </small>
+        </>
+      );
+      if (
+        editing &&
+        p.lot !== lot.id &&
+        ![...s.roasts, ...s.deliveries].some((e) => e.lot === lot.id)
+      )
+        remove = confirmRemove("Remove this empty lot?", () =>
+          commit(
+            { ...s, lots: s.lots.filter((l) => l.id !== lot.id) },
+            "Lot removed",
+          ),
+        );
+      action = () => {
+        const updated = {
+          ...lot,
+          opening: round(onHand - stock(s, { ...lot, opening: 0 })!),
+        };
+        commit(
+          {
+            ...s,
+            lots: editing
+              ? s.lots.map((l) => (l.id === lot.id ? updated : l))
+              : [...s.lots, updated],
+          },
+          "Coffee lot saved",
+        );
+      };
+      break;
+    case "roast":
+      title = existing ? "Edit roast" : "Log roast";
+      submit = existing ? "Save changes" : "Save roast";
+      body = (
+        <>
+          <div className="row upload">
+            {inputFile()}
+            <small>
+              {demo
+                ? "Sample only. File imports are disabled."
+                : imported || "Kaffelogic Nano 7 · optional"}
+            </small>
+          </div>
+          <div className="fields">
+            <NumberBox
+              label="Batch number"
+              value={r.id}
+              min={1}
+              step={1}
+              onChange={(id) => setR({ ...r, id })}
+            />
+            {dateField(r.date, (date) => setR({ ...r, date }), "Roast date")}
+            <Lots s={s} value={r.lot} set={(lot) => setR({ ...r, lot })} />
+            <Label label="Profile" wide>
+              <input
+                required
+                maxLength={150}
+                value={r.profile}
+                onChange={(e) => setR({ ...r, profile: e.target.value })}
+              />
+            </Label>
+            <NumberBox
+              label="Green weight (g)"
+              value={r.green}
+              min={0.1}
+              onChange={(green) => setR({ ...r, green })}
+            />
+            <NumberBox
+              label="Roasted weight (g)"
+              value={r.out}
+              min={0.1}
+              max={r.green || 1000000}
+              onChange={(out) => setR({ ...r, out })}
+            />
+            <NumberBox
+              label="Roast level"
+              value={r.level}
+              max={10}
+              onChange={(level) => setR({ ...r, level })}
+            />
+            <NumberBox
+              label="Rest (days)"
+              value={r.rest}
+              max={90}
+              step={1}
+              onChange={(rest) => setR({ ...r, rest })}
+            />
+            <Label label="First crack">
+              <input
+                placeholder="m:ss"
+                value={crack}
+                onChange={(e) => setCrack(e.target.value)}
+              />
+            </Label>
+            <Label label="Duration">
+              <input
+                placeholder="m:ss"
+                value={end}
+                onChange={(e) => setEnd(e.target.value)}
+              />
+            </Label>
+            <Label label="Tasting notes" wide>
+              <textarea
+                rows={3}
+                placeholder="Sweetness, texture, finish…"
+                value={r.notes}
+                onChange={(e) => setR({ ...r, notes: e.target.value })}
+              />
+            </Label>
+          </div>
+          {Number.isFinite(loss(r)) &&
+            r.date &&
+            r.rest >= 0 &&
+            r.rest <= 90 && (
+              <div className="summary">
+                {num(loss(r), 2)}% loss · Ready {fmt(add(r.date, r.rest))}
+              </div>
+            )}
+        </>
+      );
+      if (existing)
+        remove = confirmRemove(
+          "Delete batch #" + existing.id + " and restore its green weight?",
+          () =>
+            commit(
+              { ...s, roasts: s.roasts.filter((b) => b.id !== existing.id) },
+              "Roast deleted",
+            ),
+        );
+      action = () => {
+        const others = s.roasts.filter((b) => b.id !== existing?.id);
+        if (others.some((b) => b.id === r.id))
+          throw Error("This batch number is already in the log.");
+        const data = {
+          ...r,
+          crack: crack === time(r.crack) ? r.crack : parseTime(crack),
+          duration: end === time(r.duration) ? r.duration : parseTime(end),
+        };
+        if (data.crack && data.crack >= data.duration)
+          throw Error("First crack must be before roast end.");
+        commit(
+          { ...s, roasts: [...others, data] },
+          "Batch #" + r.id + " saved",
+        );
+      };
+      break;
+    case "details": {
+      const coffee = s.lots.find((l) => l.id === r.lot)!;
+      title = "Batch #" + r.id;
+      body = (
+        <>
+          <div className="coffee-name">
+            <h3>{coffee.name}</h3>
+            <span>
+              {coffee.process} ·{" "}
+              {fmt(r.date, { month: "long", day: "numeric", year: "numeric" })}
+            </span>
+          </div>
+          <dl className="spec">
+            {[
+              ["Profile", r.profile + " · " + r.level],
+              ["Green → roasted", weight(r.green) + " → " + weight(r.out)],
+              ["Loss", num(loss(r), 2) + "%"],
+              ["Ready", fmt(readyOn(r)) + " · " + r.rest + "d rest"],
+              ["Remaining", weight(sim.left.get(r.id) ?? 0)],
+              ["First crack", r.crack ? time(r.crack) : "—"],
+              ["Duration", r.duration ? time(r.duration) : "—"],
+              [
+                "Development",
+                r.crack
+                  ? time(r.duration - r.crack) +
+                    " · " +
+                    num((1 - r.crack / r.duration) * 100) +
+                    "%"
+                  : "—",
+              ],
+            ].map(([k, v]) => (
+              <div key={k}>
+                <dt>{k}</dt>
+                <dd>{v}</dd>
+              </div>
+            ))}
+          </dl>
+          <Curve r={r} />
+          <h3>Tasting notes</h3>
+          <p className="notes">{r.notes || "No tasting notes yet."}</p>
+          <button
+            type="button"
+            className="outline"
+            onClick={() => open({ kind: "roast", roast: r })}
+          >
+            <Pencil /> Edit roast
+          </button>
+        </>
+      );
+      break;
+    }
+    case "settings":
+      title = "Settings & data";
+      body = (
+        <>
+          <h3>Roastbook</h3>
+          <p>
+            {demo
+              ? "This sample journal uses fictional batches. It never reads or changes your saved journal. Reload to reset the sample."
+              : "Dates use your device’s local time. Your data stays in this browser. Export a backup before changing browsers or clearing site data."}
+          </p>
+          <button
+            type="button"
+            className="link"
+            onClick={() => open({ kind: "plan" })}
+          >
+            Consumption and roast plan <ArrowRight />
+          </button>
+          {!demo && (
+            <>
+              {" "}
+              <h3>Backup</h3>
+              <div className="row upload">
+                <button
+                  type="button"
+                  className="outline"
+                  onClick={() => {
+                    const a = document.createElement("a");
+                    a.download = "roastbook-" + today + ".json";
+                    a.href = URL.createObjectURL(
+                      new Blob([JSON.stringify(s)], {
+                        type: "application/json",
+                      }),
+                    );
+                    a.click();
+                    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+                  }}
+                >
+                  <Download /> Export JSON
+                </button>
+                {inputFile(true)}
+              </div>
+            </>
+          )}
+          <h3>Inventory rules</h3>
+          <p>
+            Each day since {fmt(s.start, { dateStyle: "medium" })}, your daily
+            amount is deducted from rested batches, oldest first. Today’s
+            estimate is deducted at day end unless you log consumption.
+            Uncovered demand doesn’t carry over.
+          </p>
+          <p>
+            Forecasts use the weekly schedule. Only logged roasts affect actual
+            inventory. A lot with no opening balance is assumed to have enough
+            beans until you set its stock.
+          </p>
+          <button
+            className="link"
+            type="button"
+            onClick={() => open({ kind: "use" })}
+          >
+            <Coffee /> Log consumption
+          </button>
+        </>
+      );
+  }
+  return (
+    <dialog
+      ref={ref}
+      onCancel={close}
+      onClick={(e) => {
+        if (e.target === ref.current) close();
+      }}
+      aria-label={title}
+    >
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          try {
+            if (pending) pending.action();
+            else action();
+          } catch (err) {
+            setError((err as Error).message);
+          }
+        }}
+      >
+        <div className="heading modal-head">
+          <h2>{title}</h2>
+          <button
+            type="button"
+            aria-label="Close"
+            className="icon"
+            onClick={close}
+          >
+            <X />
+          </button>
+        </div>
+        {pending ? <p>{pending.label}</p> : body}
+        {error && (
+          <p className="danger" role="alert">
+            {error}
+          </p>
+        )}
+        {(submit || pending) && (
+          <footer>
+            {!pending && remove}
+            <button
+              type="button"
+              className="link"
+              onClick={() => (pending ? setPending(undefined) : close())}
+            >
+              Cancel
+            </button>
+            <button className="primary">{pending ? "Confirm" : submit}</button>
+          </footer>
+        )}
+      </form>
+    </dialog>
+  );
+}
