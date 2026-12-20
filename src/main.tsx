@@ -36,6 +36,7 @@ import {
   sum,
   updatePlan,
   weight,
+  weightParts,
   type Plan,
   type Simulation,
   type State,
@@ -90,7 +91,7 @@ function Schedule({ sim, s }: { sim: Simulation; s: State }) {
             <strong>{fmt(d.date, { weekday: "long" })}</strong>
             <small>
               {d.planned} batch{d.planned === 1 ? "" : "es"} ·{" "}
-              {weight(d.planned * s.plan.green)} green
+              {weight(d.planned * s.plan.green, s.unit)} green
             </small>
             {d.planned > d.possible && (
               <small className="danger">Restock needed</small>
@@ -209,7 +210,7 @@ function Ledger({
                   {r.profile} · {r.level}
                 </td>
                 <td>
-                  {num(r.green)} → {r.out.toFixed(1)} g
+                  {weight(r.green, s.unit)} → {weight(r.out, s.unit)}
                 </td>
                 <td>{loss(r).toFixed(2)}%</td>
                 <td>{fmt(readyOn(r))}</td>
@@ -324,6 +325,9 @@ function Overview(props: View & { showGuide?: boolean }) {
   const { s, sim, today, open, showGuide } = props;
   const use = daily(s.plan),
     green = sum(s.lots.map((l) => stock(s, l) ?? 0));
+  const roasted = weightParts(sim.total, s.unit);
+  const dailyParts = weightParts(use, s.unit);
+  const stockParts = weightParts(green, s.unit, true);
   return (
     <>
       <section className="hero">
@@ -345,7 +349,7 @@ function Overview(props: View & { showGuide?: boolean }) {
                 Roasted
               </span>
               <b>
-                {num(sim.total)} <em>g</em>
+                {roasted.value} <em>{roasted.unit}</em>
               </b>
             </a>
             <a href="#planner" title="Total supply including resting batches">
@@ -363,7 +367,7 @@ function Overview(props: View & { showGuide?: boolean }) {
                 Daily use
               </span>
               <b>
-                {num(use)} <em>g</em>
+                {dailyParts.value} <em>{dailyParts.unit}</em>
               </b>
             </button>
             <button
@@ -382,7 +386,7 @@ function Overview(props: View & { showGuide?: boolean }) {
                   <em>Set stock</em>
                 ) : (
                   <>
-                    {num(green / 1000, 4)} <em>kg</em>
+                    {stockParts.value} <em>{stockParts.unit}</em>
                   </>
                 )}
               </b>
@@ -393,7 +397,7 @@ function Overview(props: View & { showGuide?: boolean }) {
       </section>
       {showGuide && <GettingStarted s={s} today={today} open={open} />}
       <div className="split">
-        <Forecast sim={sim} edit={() => open({ kind: "plan" })} />
+        <Forecast sim={sim} unit={s.unit} edit={() => open({ kind: "plan" })} />
         <Schedule s={s} sim={sim} />
       </div>
       <Ledger {...props} brief />
@@ -437,7 +441,8 @@ function Beans({ s, sim, today, open }: View) {
                 s.plan.lead +
                 " days for delivery."
               : "Based on the next 365 days."}{" "}
-            The current plan uses {weight(sum(s.plan.days) * s.plan.green)} of{" "}
+            The current plan uses{" "}
+            {weight(sum(s.plan.days) * s.plan.green, s.unit)} of{" "}
             {sim.lot.name} each week.
           </p>
         </div>
@@ -447,7 +452,9 @@ function Beans({ s, sim, today, open }: View) {
       </section>
       <div className="heading">
         <h2>On hand</h2>
-        <span>{weight(sum(s.lots.map((l) => stock(s, l) ?? 0)))} total</span>
+        <span>
+          {weight(sum(s.lots.map((l) => stock(s, l) ?? 0)), s.unit)} total
+        </span>
       </div>
       {s.lots.map((l) => {
         const on = stock(s, l);
@@ -461,14 +468,14 @@ function Beans({ s, sim, today, open }: View) {
               </small>
             </div>
             <div className="mono">
-              {on === null ? "Unset" : weight(on)}
+              {on === null ? "Unset" : weight(on, s.unit)}
               <small>
                 {on !== null &&
                   (on < 0
                     ? "Check inventory"
                     : Math.floor(on / s.plan.green) +
                       " × " +
-                      weight(s.plan.green) +
+                      weight(s.plan.green, s.unit) +
                       " batches")}
               </small>
             </div>
@@ -508,7 +515,7 @@ function Beans({ s, sim, today, open }: View) {
             >
               <span>{fmt(entry.date, { dateStyle: "medium" })}</span>
               <strong>{s.lots.find((l) => l.id === entry.lot)?.name}</strong>
-              <span>+{weight(entry.amount)}</span>
+              <span>+{weight(entry.amount, s.unit)}</span>
               <ChevronRight />
             </button>
           ))}
@@ -666,7 +673,7 @@ function Planner({
           </footer>
         </form>
         <div>
-          <Forecast sim={sim} />
+          <Forecast sim={sim} unit={s.unit} />
           <div className="heading daily">
             <h2>Daily balance</h2>
             <span className="mono">{dirty ? "Preview" : "Saved plan"}</span>
@@ -714,13 +721,13 @@ function Planner({
                           : d.possible + "/" + d.planned
                         : "—"}
                     </td>
-                    <td>{weight(d.ready)}</td>
-                    <td>{weight(d.resting)}</td>
-                    <td>{weight(d.consumed)}</td>
+                    <td>{weight(d.ready, s.unit)}</td>
+                    <td>{weight(d.resting, s.unit)}</td>
+                    <td>{weight(d.consumed, s.unit)}</td>
                     <td className="danger">
-                      {d.short ? weight(d.short) : "—"}
+                      {d.short ? weight(d.short, s.unit) : "—"}
                     </td>
-                    <td>{d.green === null ? "—" : weight(d.green)}</td>
+                    <td>{d.green === null ? "—" : weight(d.green, s.unit)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -820,6 +827,32 @@ function App() {
             ))}
           </nav>
           <div className="actions">
+            <div className="unit-toggle" role="group" aria-label="Weight units">
+              {(
+                [
+                  ["metric", "g", "Metric (g / kg)"],
+                  ["imperial", "oz", "Imperial (oz / lb)"],
+                ] as const
+              ).map(([u, label, tip]) => (
+                <button
+                  key={u}
+                  type="button"
+                  title={tip}
+                  aria-pressed={s.unit === u}
+                  onClick={() =>
+                    s.unit !== u &&
+                    save(
+                      { ...s, unit: u },
+                      u === "metric"
+                        ? "Switched to metric (g / kg)"
+                        : "Switched to imperial (oz / lb)",
+                    )
+                  }
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <button
               className="icon"
               title="Settings and backup"

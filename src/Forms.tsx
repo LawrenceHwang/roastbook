@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import {
   X,
   Plus,
@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import {
   LIMITS,
+  fromGrams,
   round,
   add,
   daily,
@@ -23,14 +24,19 @@ import {
   stock,
   sum,
   time,
+  toGrams,
+  unitSymbol,
   updatePlan,
   weight,
+  weightFactor,
   type State,
   type Roast,
   type Lot,
   type Delivery,
   type Plan,
   type Simulation,
+  type Unit,
+  type WeightScale,
 } from "./model";
 import { parseKlog } from "./klog";
 import { Curve } from "./Charts";
@@ -70,6 +76,101 @@ export function NumberBox({
         required
         value={Number.isNaN(value) ? "" : value}
         onChange={(e) => onChange(e.target.valueAsNumber)}
+      />
+    </Label>
+  );
+}
+function WeightInput({
+  value,
+  unit,
+  scale = "small",
+  min = 0,
+  max,
+  onChange,
+  inputRef,
+}: {
+  value: number;
+  unit: Unit;
+  scale?: WeightScale;
+  min?: number;
+  max: number;
+  onChange: (grams: number) => void;
+  inputRef?: Ref<HTMLInputElement>;
+}) {
+  const factor = weightFactor(unit, scale);
+  const step = unit === "metric" ? 0.1 : 0.01;
+  const maxDisplay =
+    unit === "metric" ? max : Math.floor((max / factor) * 100) / 100;
+  const minDisplay =
+    unit === "metric"
+      ? min
+      : min > 0
+        ? Math.max(0.01, Math.ceil((min / factor) * 100) / 100)
+        : 0;
+  const format = (g: number) =>
+    Number.isFinite(g) ? String(fromGrams(g, unit, scale)) : "";
+  const [text, setText] = useState(() => format(value));
+  const lastUnit = useRef(unit);
+  useEffect(() => {
+    const unitChanged = lastUnit.current !== unit;
+    lastUnit.current = unit;
+    if (unitChanged) {
+      setText(format(value));
+      return;
+    }
+    const parsed = text.trim() === "" ? NaN : Number(text);
+    const matches =
+      (Number.isNaN(value) && Number.isNaN(parsed)) ||
+      (Number.isFinite(value) &&
+        Number.isFinite(parsed) &&
+        Math.abs(toGrams(parsed, unit, scale) - value) < 0.05);
+    if (!matches) setText(format(value));
+  }, [value, unit, scale]);
+  return (
+    <input
+      ref={inputRef}
+      type="number"
+      min={minDisplay}
+      max={maxDisplay}
+      step={step}
+      required
+      value={text}
+      onChange={(e) => {
+        const next = e.target.value;
+        setText(next);
+        onChange(
+          next.trim() === "" ? NaN : toGrams(e.target.valueAsNumber, unit, scale),
+        );
+      }}
+    />
+  );
+}
+function WeightBox({
+  label,
+  value,
+  unit,
+  scale = "small",
+  min = 0,
+  max,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  unit: Unit;
+  scale?: WeightScale;
+  min?: number;
+  max: number;
+  onChange: (grams: number) => void;
+}) {
+  return (
+    <Label label={`${label} (${unitSymbol(unit, scale)})`}>
+      <WeightInput
+        value={value}
+        unit={unit}
+        scale={scale}
+        min={min}
+        max={max}
+        onChange={onChange}
       />
     </Label>
   );
@@ -126,6 +227,7 @@ export function PlanFields({
     set({ ...p, brews: p.brews.filter((_, i) => i !== index) });
   };
   const multi = p.brews.length > 1;
+  const smallUnit = unitSymbol(s.unit, "small");
   return (
     <>
       <div className="heading subhead">
@@ -144,7 +246,11 @@ export function PlanFields({
         {p.brews.map((grams, i) => (
           <label className={multi ? "" : "wide"} key={i}>
             <span className="field-head">
-              <span>{multi ? `Brew ${i + 1} (g)` : "Daily total (g)"}</span>
+              <span>
+                {multi
+                  ? `Brew ${i + 1} (${smallUnit})`
+                  : `Daily total (${smallUnit})`}
+              </span>
               {multi && (
                 <button
                   type="button"
@@ -156,28 +262,29 @@ export function PlanFields({
                 </button>
               )}
             </span>
-            <input
-              ref={i === p.brews.length - 1 ? lastBrew : undefined}
-              type="number"
+            <WeightInput
+              inputRef={i === p.brews.length - 1 ? lastBrew : undefined}
+              value={grams}
+              unit={s.unit}
               min={0}
               max={LIMITS.maxBrewGrams}
-              step={0.1}
-              required
-              value={Number.isNaN(grams) ? "" : grams}
-              onChange={(e) => setBrew(i, e.target.valueAsNumber)}
+              onChange={(v) => setBrew(i, v)}
             />
           </label>
         ))}
       </div>
       {multi && Number.isFinite(daily(p)) && (
-        <div className="brew-total">Total: {weight(daily(p))} / day</div>
+        <div className="brew-total">
+          Total: {weight(daily(p), s.unit)} / day
+        </div>
       )}
       <h3>Roast settings</h3>
       <div className="fields">
         <Lots s={s} value={p.lot} set={(lot) => set({ ...p, lot })} />
-        <NumberBox
-          label="Green per batch (g)"
+        <WeightBox
+          label="Green per batch"
           value={p.green}
+          unit={s.unit}
           min={0.1}
           max={LIMITS.maxBatchGreen}
           onChange={change("green")}
@@ -235,8 +342,8 @@ export function PlanFields({
       <div className="summary">
         {Number.isFinite(sum(p.days) * output(p) + daily(p)) && (
           <>
-            {weight(sum(p.days) * output(p))} roasted · {weight(7 * daily(p))}{" "}
-            needed per week
+            {weight(sum(p.days) * output(p), s.unit)} roasted ·{" "}
+            {weight(7 * daily(p), s.unit)} needed per week
           </>
         )}
       </div>
@@ -441,7 +548,7 @@ export default function Forms({
         <>
           <p>
             Enter the total used for this day. This replaces the{" "}
-            {weight(daily(p))} daily estimate. Enter 0 for a day off.
+            {weight(daily(p), s.unit)} daily estimate. Enter 0 for a day off.
           </p>
           <div className="fields">
             {dateField(
@@ -453,9 +560,10 @@ export default function Forms({
               "Date",
               s.start <= today ? s.start : today,
             )}
-            <NumberBox
-              label="Coffee used (g)"
+            <WeightBox
+              label="Coffee used"
               value={use}
+              unit={s.unit}
               max={LIMITS.maxDailyUsage}
               onChange={setUse}
             />
@@ -506,18 +614,20 @@ export default function Forms({
               (date) => setEntry({ ...entry, date }),
               "Received",
             )}
-            <NumberBox
-              label="Added weight (g)"
+            <WeightBox
+              label="Added weight"
+              value={entry.amount}
+              unit={s.unit}
+              scale="large"
               min={0.1}
               max={LIMITS.maxDelivery}
-              value={entry.amount}
               onChange={(amount) => setEntry({ ...entry, amount })}
             />
           </div>
           {s.lots.find((l) => l.id === entry.lot)?.opening === null && (
             <small>
               Opening stock is unset. This delivery will start the balance at{" "}
-              {weight(entry.amount || 0)}.
+              {weight(entry.amount || 0, s.unit)}.
             </small>
           )}
         </>
@@ -574,10 +684,12 @@ export default function Forms({
                 onChange={(e) => setLot({ ...lot, process: e.target.value })}
               />
             </Label>
-            <NumberBox
-              label="On hand now (g)"
-              max={LIMITS.maxStock}
+            <WeightBox
+              label="On hand now"
               value={onHand}
+              unit={s.unit}
+              scale="large"
+              max={LIMITS.maxStock}
               onChange={setOnHand}
             />
           </div>
@@ -648,16 +760,18 @@ export default function Forms({
                 onChange={(e) => setR({ ...r, profile: e.target.value })}
               />
             </Label>
-            <NumberBox
-              label="Green weight (g)"
+            <WeightBox
+              label="Green weight"
               value={r.green}
+              unit={s.unit}
               min={0.1}
               max={LIMITS.maxBatchGreen}
               onChange={(green) => setR({ ...r, green })}
             />
-            <NumberBox
-              label="Roasted weight (g)"
+            <WeightBox
+              label="Roasted weight"
               value={r.out}
+              unit={s.unit}
               min={0.1}
               max={
                 r.green > 0
@@ -760,10 +874,13 @@ export default function Forms({
           <dl className="spec">
             {[
               ["Profile", r.profile + " · " + r.level],
-              ["Green → roasted", weight(r.green) + " → " + weight(r.out)],
+              [
+                "Green → roasted",
+                weight(r.green, s.unit) + " → " + weight(r.out, s.unit),
+              ],
               ["Loss", num(loss(r), 2) + "%"],
               ["Ready", fmt(readyOn(r)) + " · " + r.rest + "d rest"],
-              ["Remaining", weight(sim.left.get(r.id) ?? 0)],
+              ["Remaining", weight(sim.left.get(r.id) ?? 0, s.unit)],
               ["First crack", r.crack ? time(r.crack) : "—"],
               ["Duration", r.duration ? time(r.duration) : "—"],
               [
@@ -800,6 +917,32 @@ export default function Forms({
       title = "Settings & data";
       body = (
         <>
+          <h3>Weight units</h3>
+          <div className="unit-toggle full" role="group" aria-label="Weight units">
+            {(
+              [
+                ["metric", "Metric (g / kg)"],
+                ["imperial", "Imperial (oz / lb)"],
+              ] as const
+            ).map(([u, label]) => (
+              <button
+                key={u}
+                type="button"
+                aria-pressed={s.unit === u}
+                onClick={() =>
+                  s.unit !== u &&
+                  commit(
+                    { ...s, unit: u },
+                    u === "metric"
+                      ? "Switched to metric (g / kg)"
+                      : "Switched to imperial (oz / lb)",
+                  )
+                }
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <h3>Roastbook</h3>
           <p>
             {demo

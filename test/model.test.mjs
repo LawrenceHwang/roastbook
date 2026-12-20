@@ -1,16 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  GRAMS_PER_LB,
+  GRAMS_PER_OZ,
   LIMITS,
+  fromGrams,
   initial,
   stock,
   simulate,
+  toGrams,
   updatePlan,
   schema,
   add,
   daily,
   output,
   localDay,
+  weight,
+  weightParts,
 } from "../src/model.ts";
 import { parseKlog } from "../src/klog.ts";
 import { sampleJournal } from "../src/sample.ts";
@@ -221,4 +227,33 @@ test("schema enforces reasonable limits and rejects boundary violations", () => 
   const zeroUse = updatePlan(base, { ...base.plan, brews: [0] }, today);
   assert.equal(daily(zeroUse.plan), 0);
   assert.equal(simulate(zeroUse, today).days[0].consumed, 0);
+});
+test("metric and imperial weight formatting, conversions and schema defaults", () => {
+  const s = initial(today);
+  assert.equal(s.unit, "metric");
+  const legacy = JSON.parse(JSON.stringify(s));
+  delete legacy.unit;
+  assert.equal(schema.parse(legacy).unit, "metric");
+  assert.equal(schema.parse({ ...s, unit: "imperial" }).unit, "imperial");
+  assert.equal(schema.safeParse({ ...s, unit: "stone" }).success, false);
+
+  assert.equal(weight(25, "metric"), "25 g");
+  assert.equal(weight(1500, "metric"), "1.5 kg");
+  assert.equal(weight(GRAMS_PER_OZ, "imperial"), "1 oz");
+  assert.equal(weight(GRAMS_PER_LB, "imperial"), "1 lb");
+  assert.equal(weight(GRAMS_PER_LB * 2.5, "imperial"), "2.5 lb");
+  assert.deepEqual(weightParts(GRAMS_PER_LB / 2, "imperial", true), {
+    value: "0.5",
+    unit: "lb",
+  });
+  assert.equal(fromGrams(GRAMS_PER_OZ * 3.5, "imperial", "small"), 3.5);
+  assert.equal(fromGrams(GRAMS_PER_LB * 2, "imperial", "large"), 2);
+  assert.equal(
+    Math.abs(toGrams(1, "imperial", "small") - GRAMS_PER_OZ) < 0.001,
+    true,
+  );
+  assert.equal(
+    Math.abs(toGrams(1, "imperial", "large") - GRAMS_PER_LB) < 0.001,
+    true,
+  );
 });

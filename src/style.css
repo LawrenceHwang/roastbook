@@ -204,7 +204,40 @@ nav a[aria-current]:after {
   height: 2px;
 }
 .actions {
-  gap: 23px;
+  gap: 16px;
+}
+.unit-toggle {
+  display: inline-flex;
+  border: 1px solid #c7bca9;
+  border-radius: 2px;
+  overflow: hidden;
+  background: transparent;
+}
+.unit-toggle button {
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.unit-toggle button + button {
+  border-left: 1px solid #c7bca9;
+}
+.unit-toggle button[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--ink);
+}
+.unit-toggle button:hover:not([aria-pressed="true"]) {
+  color: var(--ink);
+}
+.unit-toggle.full {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+}
+.unit-toggle.full button {
+  padding: 10px 14px;
+  font-size: 14px;
 }
 .icon {
   justify-content: center;

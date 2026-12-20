@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { ChevronDown, Info, SlidersHorizontal } from "lucide-react";
 import {
+  GRAMS_PER_LB,
+  GRAMS_PER_OZ,
   fmt,
   num,
   time,
@@ -8,21 +10,37 @@ import {
   sum,
   type Simulation,
   type Roast,
+  type Unit,
 } from "./model";
 
 export function Forecast({
   sim,
+  unit = "metric",
   edit,
 }: {
   sim: Simulation;
+  unit?: Unit;
   edit?: () => void;
 }) {
   const [range, setRange] = useState(14);
   const [focus, setFocus] = useState<number | null>(null);
   const days = sim.days.slice(0, range);
   const peak = Math.max(100, ...days.map((d) => d.ready + d.resting));
-  const step =
-    peak <= 400 ? Math.ceil(peak / 100) * 25 : Math.ceil(peak / 400) * 100;
+  let step: number;
+  if (unit === "imperial") {
+    const peakOz = Math.max(4, peak / GRAMS_PER_OZ);
+    if (peakOz <= 16) {
+      step = Math.ceil(peakOz / 4) * GRAMS_PER_OZ;
+    } else {
+      const peakLb = peak / GRAMS_PER_LB;
+      const stepLb =
+        peakLb <= 2 ? 0.5 : peakLb <= 4 ? 1 : Math.ceil(peakLb / 4);
+      step = stepLb * GRAMS_PER_LB;
+    }
+  } else {
+    step =
+      peak <= 400 ? Math.ceil(peak / 100) * 25 : Math.ceil(peak / 400) * 100;
+  }
   const max = 4 * step,
     short = sum(days.map((d) => d.short));
   const stock = days[0].green;
@@ -74,11 +92,11 @@ export function Forecast({
         className="plot"
         onMouseLeave={() => setFocus(null)}
         onBlur={() => setFocus(null)}
-        style={{ marginLeft: max > 999 ? 56 : 39 }}
+        style={{ marginLeft: unit === "imperial" || max > 999 ? 56 : 39 }}
       >
         {[0, 1, 2, 3, 4].map((i) => (
           <div key={i} className="gridline" style={{ bottom: i * 25 + "%" }}>
-            <span>{weight(i * step)}</span>
+            <span>{weight(i * step, unit)}</span>
           </div>
         ))}
         {days.map((d, i) => (
@@ -88,11 +106,11 @@ export function Forecast({
             aria-label={
               fmt(d.date) +
               ", " +
-              weight(d.ready) +
+              weight(d.ready, unit) +
               " ready, " +
-              weight(d.resting) +
+              weight(d.resting, unit) +
               " resting, " +
-              weight(d.short) +
+              weight(d.short, unit) +
               " short"
             }
             onMouseEnter={() => setFocus(i)}
@@ -134,17 +152,17 @@ export function Forecast({
               · day end
             </strong>
             <div>
-              Ready <b>{weight(info.ready)}</b>
+              Ready <b>{weight(info.ready, unit)}</b>
             </div>
             <div>
-              Resting <b>{weight(info.resting)}</b>
+              Resting <b>{weight(info.resting, unit)}</b>
             </div>
             <div>
-              Used <b>{weight(info.consumed)}</b>
+              Used <b>{weight(info.consumed, unit)}</b>
             </div>
             {!!info.short && (
               <div>
-                Uncovered <b>{weight(info.short)}</b>
+                Uncovered <b>{weight(info.short, unit)}</b>
               </div>
             )}
             {!!info.planned && (
@@ -157,7 +175,7 @@ export function Forecast({
             )}
             {info.green !== null && (
               <div>
-                Green <b>{weight(info.green)}</b>
+                Green <b>{weight(info.green, unit)}</b>
               </div>
             )}
           </div>
@@ -169,11 +187,14 @@ export function Forecast({
           {short > 0
             ? sim.nextReady &&
               days.every((d) => !d.short || d.date < sim.nextReady)
-              ? weight(short) +
+              ? weight(short, unit) +
                 " needed before " +
                 fmt(sim.nextReady) +
                 " while your coffee rests."
-              : weight(short) + " of demand uncovered over " + range + " days."
+              : weight(short, unit) +
+                " of demand uncovered over " +
+                range +
+                " days."
             : "Your plan covers all " + range + " days."}{" "}
           {stock === null && "Assumes enough green beans."}
         </span>

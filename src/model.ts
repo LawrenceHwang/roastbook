@@ -94,9 +94,15 @@ const plan = z.preprocess(
       .max(LIMITS.maxBrews),
   }),
 );
+export const GRAMS_PER_OZ = 28.349523125;
+export const GRAMS_PER_LB = 453.59237;
+export type Unit = "metric" | "imperial";
+export type WeightScale = "small" | "large";
+
 export const schema = z
   .object({
     version: z.literal(1),
+    unit: z.enum(["metric", "imperial"]).default("metric"),
     start: day,
     plan,
     lots: z.array(bean).min(1),
@@ -121,8 +127,45 @@ export type Delivery = z.infer<typeof delivery>;
 export type Plan = z.infer<typeof plan>;
 export const num = (n: number, d = 1) =>
   n.toLocaleString("en-US", { maximumFractionDigits: d });
-export const weight = (n: number) =>
-  n >= 1000 ? num(n / 1000, 3) + " kg" : num(n) + " g";
+export const weightFactor = (unit: Unit, scale: WeightScale = "small") =>
+  unit === "metric" ? 1 : scale === "large" ? GRAMS_PER_LB : GRAMS_PER_OZ;
+export const unitSymbol = (unit: Unit, scale: WeightScale = "small") =>
+  unit === "metric" ? "g" : scale === "large" ? "lb" : "oz";
+export const fromGrams = (
+  g: number,
+  unit: Unit,
+  scale: WeightScale = "small",
+) => {
+  if (!Number.isFinite(g)) return NaN;
+  const v = g / weightFactor(unit, scale);
+  return unit === "metric" ? round(v) : Math.round(v * 100) / 100;
+};
+export const toGrams = (
+  v: number,
+  unit: Unit,
+  scale: WeightScale = "small",
+) => (Number.isFinite(v) ? round(v * weightFactor(unit, scale)) : NaN);
+export const weightParts = (
+  n: number,
+  unit: Unit = "metric",
+  forceLarge = false,
+): { value: string; unit: string } => {
+  if (unit === "imperial") {
+    if (forceLarge || Math.abs(n) >= GRAMS_PER_LB)
+      return { value: num(n / GRAMS_PER_LB, 2), unit: "lb" };
+    return { value: num(n / GRAMS_PER_OZ, 2), unit: "oz" };
+  }
+  if (forceLarge || Math.abs(n) >= 1000)
+    return {
+      value: num(n / 1000, forceLarge ? 4 : 3),
+      unit: "kg",
+    };
+  return { value: num(n), unit: "g" };
+};
+export const weight = (n: number, unit: Unit = "metric") => {
+  const { value, unit: u } = weightParts(n, unit);
+  return `${value} ${u}`;
+};
 export const sum = (a: number[]) => a.reduce((n, x) => n + x, 0);
 export const round = (v: number) => Math.round(v * 1000) / 1000;
 export const dateOf = (s: string) => new Date(s + "T12:00:00Z");
