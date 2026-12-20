@@ -29,6 +29,7 @@ const batch = z
     date: day,
     green: finiteGrams(LIMITS.maxBatchGreen).positive(),
     out: finiteGrams(LIMITS.maxBatchGreen).positive(),
+    estimated: z.boolean().optional(),
     rest: z.int().min(0).max(LIMITS.maxRestDays),
     profile: text,
     level: z.number().min(0).max(LIMITS.maxRoastLevel),
@@ -78,21 +79,30 @@ const plan = z.preprocess(
     }
     return raw;
   },
-  z.object({
-    overrides: z
-      .record(day, z.int().min(0).max(LIMITS.maxBatchesPerDay))
-      .default({}),
-    lot: text,
-    days: z.array(z.int().min(0).max(LIMITS.maxBatchesPerDay)).length(7),
-    green: finiteGrams(LIMITS.maxBatchGreen).positive(),
-    rest: z.int().min(0).max(LIMITS.maxRestDays),
-    loss: z.number().min(0).max(LIMITS.maxLossPct),
-    lead: z.int().min(0).max(LIMITS.maxLeadDays),
-    brews: z
-      .array(finiteGrams(LIMITS.maxBrewGrams))
-      .min(1)
-      .max(LIMITS.maxBrews),
-  }),
+  z
+    .object({
+      overrides: z
+        .record(day, z.int().min(0).max(LIMITS.maxBatchesPerDay))
+        .default({}),
+      lot: text,
+      days: z.array(z.int().min(0).max(LIMITS.maxBatchesPerDay)).length(7),
+      green: finiteGrams(LIMITS.maxBatchGreen).positive(),
+      rest: z.int().min(0).max(LIMITS.maxRestDays),
+      loss: z.number().min(0).max(LIMITS.maxLossPct),
+      lead: z.int().min(0).max(LIMITS.maxLeadDays),
+      brews: z
+        .array(finiteGrams(LIMITS.maxBrewGrams))
+        .min(1)
+        .max(LIMITS.maxBrews),
+      consumptionMode: z.enum(["daily", "weekly"]).default("daily"),
+      dailyByDay: z
+        .array(finiteGrams(LIMITS.maxDailyUsage))
+        .length(7)
+        .optional(),
+    })
+    .refine(
+      (p) => p.consumptionMode !== "weekly" || p.dailyByDay !== undefined,
+    ),
 );
 export const GRAMS_PER_OZ = 28.349523125;
 export const GRAMS_PER_LB = 453.59237;
@@ -169,8 +179,27 @@ export const weight = (n: number, unit: Unit = "metric") => {
 export const sum = (a: number[]) => a.reduce((n, x) => n + x, 0);
 export const round = (v: number) => Math.round(v * 1000) / 1000;
 export const dateOf = (s: string) => new Date(s + "T12:00:00Z");
+export const daysBetween = (from: string, to: string) =>
+  Math.round((+dateOf(to) - +dateOf(from)) / 86400000);
 export const add = (s: string, n: number) =>
   new Date(+dateOf(s) + n * 86400000).toISOString().slice(0, 10);
+export const FRESHNESS_STALE_DAYS = 98; // 14 weeks after resting
+const FRESHNESS_DECAY_K = Math.LN2 / 21; // ~3-week volatile aroma half-life
+const FRESHNESS_TAIL = Math.exp(-FRESHNESS_DECAY_K * FRESHNESS_STALE_DAYS);
+export function freshnessScore(daysSinceReady: number): number {
+  if (daysSinceReady <= 0) return 100;
+  if (daysSinceReady >= FRESHNESS_STALE_DAYS) return 0;
+  const raw =
+    (Math.exp(-FRESHNESS_DECAY_K * daysSinceReady) - FRESHNESS_TAIL) /
+    (1 - FRESHNESS_TAIL);
+  return round(Math.max(0, Math.min(100, raw * 100)));
+}
+export function freshnessLabel(score: number): string {
+  if (score >= 60) return "Peak";
+  if (score >= 30) return "Fresh";
+  if (score >= 10) return "Fading";
+  return "Stale";
+}
 export const weekday = (s: string) => dateOf(s).getUTCDay();
 export const fmt = (
   s: string,
@@ -188,6 +217,338 @@ export function time(s: number) {
     String(Math.round(s) % 60).padStart(2, "0")
   );
 }
+export type ForecastSeries = {
+  ready: boolean;
+  resting: boolean;
+  short: boolean;
+};
+export const DEFAULT_FORECAST_SERIES: ForecastSeries = {
+  ready: true,
+  resting: true,
+  short: true,
+};
+export const seriesEqual = (a: ForecastSeries, b: ForecastSeries) =>
+  a.ready === b.ready && a.resting === b.resting && a.short === b.short;
+export const PLANNER_DEFAULTS = {
+  range: 14 as const,
+  limit: 14 as const,
+  customCount: 0,
+  series: DEFAULT_FORECAST_SERIES,
+};
+export type ForecastRange = 7 | 14 | 30 | 60;
+export type BalanceLimit = 14 | 60;
+export type PlannerState = {
+  draft: Plan;
+  range: ForecastRange;
+  limit: BalanceLimit;
+  customDay: string;
+  customCount: number;
+  series: ForecastSeries;
+};
+export type ConsumptionMode = "daily" | "weekly";
+export const defaultPlan = (lot = "default"): Plan => ({
+  overrides: {},
+  lot,
+  days: [0, 1, 0, 0, 1, 0, 0],
+  green: 100,
+  rest: 3,
+  loss: 13,
+  lead: 7,
+  brews: [25],
+  consumptionMode: "daily",
+});
+export function plansEqual(a: Plan, b: Plan): boolean {
+  const modeA = a.consumptionMode ?? "daily";
+  const modeB = b.consumptionMode ?? "daily";
+  if (
+    modeA !== modeB ||
+    a.lot !== b.lot ||
+    a.green !== b.green ||
+    a.rest !== b.rest ||
+    a.loss !== b.loss ||
+    a.lead !== b.lead ||
+    a.days.length !== b.days.length
+  )
+    return false;
+  if (a.days.some((v, i) => v !== b.days[i])) return false;
+  if (modeA === "weekly") {
+    if (
+      !a.dailyByDay ||
+      !b.dailyByDay ||
+      a.dailyByDay.length !== 7 ||
+      b.dailyByDay.length !== 7
+    )
+      return false;
+    if (a.dailyByDay.some((v, i) => v !== b.dailyByDay![i])) return false;
+  } else {
+    if (a.brews.length !== b.brews.length) return false;
+    if (a.brews.some((v, i) => v !== b.brews[i])) return false;
+  }
+  const aKeys = Object.keys(a.overrides);
+  const bKeys = Object.keys(b.overrides);
+  if (aKeys.length !== bKeys.length) return false;
+  return aKeys.every((k) => a.overrides[k] === b.overrides[k]);
+}
+const DAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0] as const;
+
+function maxWeightLabel(
+  grams: number,
+  unit: Unit,
+  scale: WeightScale = "small",
+) {
+  const sym = unitSymbol(unit, scale);
+  if (unit === "metric") return `${num(grams, 1)} ${sym}`;
+  const maxDisplay = Math.floor((grams / weightFactor(unit, scale)) * 100) / 100;
+  return `${num(maxDisplay, 2)} ${sym}`;
+}
+
+export type PlanValidation = {
+  valid: boolean;
+  errors: string[];
+  fields: Set<string>;
+};
+
+export function validatePlan(
+  p: Plan,
+  unit: Unit = "metric",
+): PlanValidation {
+  const errors: string[] = [];
+  const fields = new Set<string>();
+
+  if (p.consumptionMode === "weekly") {
+    const badDays: string[] = [];
+    for (const j of WEEK_ORDER) {
+      const v = p.dailyByDay?.[j];
+      if (
+        typeof v !== "number" ||
+        !Number.isFinite(v) ||
+        v < 0 ||
+        v > LIMITS.maxDailyUsage
+      ) {
+        fields.add(`daily-${j}`);
+        badDays.push(DAY_LABELS[j]);
+      }
+    }
+    if (badDays.length) {
+      errors.push(
+        `Daily consumption (${badDays.join(", ")}) must be between 0 and ${maxWeightLabel(LIMITS.maxDailyUsage, unit)}.`,
+      );
+    }
+  } else {
+    let badBrew = false;
+    if (p.brews.length === 0 || p.brews.length > LIMITS.maxBrews) {
+      badBrew = true;
+    } else {
+      p.brews.forEach((v, i) => {
+        if (!Number.isFinite(v) || v < 0 || v > LIMITS.maxBrewGrams) {
+          fields.add(`brew-${i}`);
+          badBrew = true;
+        }
+      });
+    }
+    if (badBrew) {
+      const label = p.brews.length > 1 ? "Each brew" : "Daily total";
+      errors.push(
+        `${label} must be between 0 and ${maxWeightLabel(LIMITS.maxBrewGrams, unit)}.`,
+      );
+    }
+  }
+
+  if (
+    !Number.isFinite(p.green) ||
+    p.green <= 0 ||
+    p.green > LIMITS.maxBatchGreen
+  ) {
+    fields.add("green");
+    errors.push(
+      `Green per batch must be greater than 0 and at most ${maxWeightLabel(LIMITS.maxBatchGreen, unit)}.`,
+    );
+  }
+  if (!Number.isFinite(p.loss) || p.loss < 0 || p.loss > LIMITS.maxLossPct) {
+    fields.add("loss");
+    errors.push(`Weight loss must be between 0% and ${LIMITS.maxLossPct}%.`);
+  }
+  if (
+    !Number.isInteger(p.rest) ||
+    p.rest < 0 ||
+    p.rest > LIMITS.maxRestDays
+  ) {
+    fields.add("rest");
+    errors.push(
+      `Rest days must be a whole number from 0 to ${LIMITS.maxRestDays}.`,
+    );
+  }
+  if (
+    !Number.isInteger(p.lead) ||
+    p.lead < 0 ||
+    p.lead > LIMITS.maxLeadDays
+  ) {
+    fields.add("lead");
+    errors.push(
+      `Restock lead must be a whole number from 0 to ${LIMITS.maxLeadDays}.`,
+    );
+  }
+
+  const badBatchDays: string[] = [];
+  for (const j of WEEK_ORDER) {
+    const v = p.days[j];
+    if (!Number.isInteger(v) || v < 0 || v > LIMITS.maxBatchesPerDay) {
+      fields.add(`batch-${j}`);
+      badBatchDays.push(DAY_LABELS[j]);
+    }
+  }
+  if (badBatchDays.length) {
+    errors.push(
+      `Weekly batches (${badBatchDays.join(", ")}) must be a whole number from 0 to ${LIMITS.maxBatchesPerDay}.`,
+    );
+  }
+
+  const badOverrides = Object.entries(p.overrides).some(
+    ([d, n]) =>
+      !/^\d{4}-\d{2}-\d{2}$/.test(d) ||
+      d < "1900-01-01" ||
+      d >= "9999-01-01" ||
+      !Number.isInteger(n) ||
+      n < 0 ||
+      n > LIMITS.maxBatchesPerDay,
+  );
+  if (badOverrides) {
+    fields.add("overrides");
+    errors.push(
+      `One-off batch overrides must be whole numbers from 0 to ${LIMITS.maxBatchesPerDay}.`,
+    );
+  }
+
+  return { valid: errors.length === 0, errors, fields };
+}
+
+export function isValidPlan(p: Plan): boolean {
+  return validatePlan(p).valid;
+}
+export function normalizePlan(p: Plan): Plan {
+  if (p.consumptionMode === "weekly" && p.dailyByDay) {
+    const brewsValid =
+      p.brews.length > 0 &&
+      p.brews.length <= LIMITS.maxBrews &&
+      p.brews.every(
+        (n) => Number.isFinite(n) && n >= 0 && n <= LIMITS.maxBrewGrams,
+      );
+    const avg = Math.min(LIMITS.maxBrewGrams, round(sum(p.dailyByDay) / 7));
+    return {
+      ...p,
+      consumptionMode: "weekly",
+      brews: brewsValid ? p.brews : [Number.isFinite(avg) ? avg : 0],
+    };
+  }
+  const { dailyByDay: _, ...rest } = p;
+  return { ...rest, consumptionMode: "daily" };
+}
+const seriesSchema = z
+  .object({
+    ready: z.boolean().default(true),
+    resting: z.boolean().default(true),
+    short: z.boolean().default(true),
+  })
+  .default(DEFAULT_FORECAST_SERIES);
+const plannerSchema = z.object({
+  draft: plan.nullable().default(null),
+  range: z
+    .union([z.literal(7), z.literal(14), z.literal(30), z.literal(60)])
+    .default(PLANNER_DEFAULTS.range),
+  limit: z
+    .union([z.literal(14), z.literal(60)])
+    .default(PLANNER_DEFAULTS.limit),
+  customDay: day.optional(),
+  customCount: z
+    .int()
+    .min(0)
+    .max(LIMITS.maxBatchesPerDay)
+    .default(PLANNER_DEFAULTS.customCount),
+  series: seriesSchema,
+});
+export function defaultPlannerState(s: State, today: string): PlannerState {
+  return {
+    draft: defaultPlan(s.lots[0].id),
+    range: PLANNER_DEFAULTS.range,
+    limit: PLANNER_DEFAULTS.limit,
+    customDay: today,
+    customCount: PLANNER_DEFAULTS.customCount,
+    series: { ...DEFAULT_FORECAST_SERIES },
+  };
+}
+export function loadPlannerState(
+  s: State,
+  today: string,
+  raw?: string | null,
+): PlannerState {
+  const base: PlannerState = {
+    draft: s.plan,
+    range: PLANNER_DEFAULTS.range,
+    limit: PLANNER_DEFAULTS.limit,
+    customDay: today,
+    customCount: PLANNER_DEFAULTS.customCount,
+    series: { ...DEFAULT_FORECAST_SERIES },
+  };
+  if (!raw) return base;
+  try {
+    const parsed = plannerSchema.safeParse(JSON.parse(raw));
+    if (!parsed.success) return base;
+    const { draft, range, limit, customDay, customCount, series } = parsed.data;
+    const validLot = draft && s.lots.some((l) => l.id === draft.lot);
+    return {
+      draft: draft ? (validLot ? draft : { ...draft, lot: s.plan.lot }) : s.plan,
+      range,
+      limit,
+      customDay:
+        customDay && customDay >= today && customDay <= add(today, 365)
+          ? customDay
+          : today,
+      customCount,
+      series,
+    };
+  } catch {
+    return base;
+  }
+}
+export function serializePlannerState(
+  planner: PlannerState,
+  savedPlan: Plan,
+  today: string,
+): string | null | undefined {
+  const validDraft = plan.safeParse(normalizePlan(planner.draft));
+  if (!validDraft.success) return undefined;
+  const draft = plansEqual(validDraft.data, savedPlan) ? null : validDraft.data;
+  const customDay =
+    planner.customDay >= today && planner.customDay <= add(today, 365)
+      ? planner.customDay
+      : today;
+  const customCount =
+    Number.isInteger(planner.customCount) &&
+    planner.customCount >= 0 &&
+    planner.customCount <= LIMITS.maxBatchesPerDay
+      ? planner.customCount
+      : PLANNER_DEFAULTS.customCount;
+  const series = planner.series ?? DEFAULT_FORECAST_SERIES;
+  if (
+    draft === null &&
+    planner.range === PLANNER_DEFAULTS.range &&
+    planner.limit === PLANNER_DEFAULTS.limit &&
+    customDay === today &&
+    customCount === PLANNER_DEFAULTS.customCount &&
+    seriesEqual(series, DEFAULT_FORECAST_SERIES)
+  ) {
+    return null;
+  }
+  return JSON.stringify({
+    draft,
+    range: planner.range,
+    limit: planner.limit,
+    ...(customDay !== today ? { customDay } : {}),
+    customCount,
+    ...(!seriesEqual(series, DEFAULT_FORECAST_SERIES) ? { series } : {}),
+  });
+}
 export const initial = (today = localDay()): State =>
   schema.parse({
     version: 1,
@@ -198,15 +559,7 @@ export const initial = (today = localDay()): State =>
     ],
     deliveries: [],
     usage: {},
-    plan: {
-      lot: "default",
-      brews: [25],
-      green: 100,
-      rest: 3,
-      loss: 13,
-      days: [0, 1, 0, 0, 1, 0, 0],
-      lead: 7,
-    },
+    plan: defaultPlan(),
   });
 
 export function stock(s: State, l: Lot) {
@@ -217,10 +570,82 @@ export function stock(s: State, l: Lot) {
       sum(s.roasts.filter((r) => r.lot === l.id).map((r) => r.green)),
   );
 }
-export const daily = (p: Plan) => round(sum(p.brews));
+export const dailyForWeekday = (p: Plan, dayOfWeek: number) =>
+  p.consumptionMode === "weekly" && p.dailyByDay
+    ? round(p.dailyByDay[dayOfWeek])
+    : round(sum(p.brews));
+export const dailyFor = (p: Plan, date: string) =>
+  dailyForWeekday(p, weekday(date));
+export const weeklyNeed = (p: Plan) =>
+  p.consumptionMode === "weekly" && p.dailyByDay
+    ? round(sum(p.dailyByDay))
+    : round(7 * sum(p.brews));
+export const daily = (p: Plan) =>
+  p.consumptionMode === "weekly" && p.dailyByDay
+    ? round(sum(p.dailyByDay) / 7)
+    : round(sum(p.brews));
 export const output = (p: Plan) => round(p.green * (1 - p.loss / 100));
 export const readyOn = (r: Roast) => add(r.date, r.rest);
 export const loss = (r: Roast) => 100 * (1 - r.out / r.green);
+export type RoastedEstimate = {
+  out: number;
+  loss: number;
+  source: string;
+};
+export function estimateRoastedWeight(
+  s: State,
+  draft: {
+    id?: number;
+    lot: string;
+    profile: string;
+    level: number;
+    green: number;
+  },
+): RoastedEstimate {
+  const profileKey = draft.profile.trim().toLowerCase();
+  const measured = s.roasts.filter(
+    (b) => b.id !== draft.id && !b.estimated && b.green > 0 && b.out > 0,
+  );
+  const avgLoss = (list: Roast[]) =>
+    round(sum(list.map((b) => loss(b))) / list.length);
+
+  let estLoss: number;
+  let source: string;
+
+  const sameProfile = profileKey
+    ? measured.filter((b) => b.profile.trim().toLowerCase() === profileKey)
+    : [];
+  const sameProfileAndLevel = Number.isFinite(draft.level)
+    ? sameProfile.filter((b) => Math.abs(b.level - draft.level) <= 0.5)
+    : [];
+  const sameLot = measured.filter((b) => b.lot === draft.lot);
+
+  if (sameProfileAndLevel.length) {
+    estLoss = avgLoss(sameProfileAndLevel);
+    source =
+      sameProfileAndLevel.length === 1
+        ? "matching roast"
+        : `${sameProfileAndLevel.length} matching roasts`;
+  } else if (sameProfile.length) {
+    estLoss = avgLoss(sameProfile);
+    source = "profile avg";
+  } else if (sameLot.length) {
+    estLoss = avgLoss(sameLot);
+    source = "lot avg";
+  } else {
+    estLoss = s.plan.loss;
+    source = "plan default";
+  }
+
+  estLoss = Math.min(LIMITS.maxLossPct, Math.max(0, estLoss));
+  const rawOut = draft.green * (1 - estLoss / 100);
+  const minOut = Math.min(draft.green, 0.1);
+  const out = Math.min(
+    draft.green,
+    Math.max(minOut, Math.round(rawOut * 10) / 10),
+  );
+  return { out, loss: round(estLoss), source };
+}
 export const roastOrder = (a: Roast, b: Roast) =>
   a.date.localeCompare(b.date) || a.id - b.id;
 export type Day = {
@@ -232,22 +657,59 @@ export type Day = {
   planned: number;
   possible: number;
   green: number | null;
+  freshness: number | null;
+  brewAge: number | null;
 };
 type Portion = { ready: string; left: number; id?: number };
-function consume(queue: Portion[], date: string, amount: number) {
+type ConsumeResult = {
+  short: number;
+  freshness: number | null;
+  age: number | null;
+};
+function consume(
+  queue: Portion[],
+  date: string,
+  amount: number,
+): ConsumeResult {
+  let taken = 0;
+  let weightedFresh = 0;
+  let weightedAge = 0;
   for (const portion of queue) {
     if (!amount) break;
     if (portion.ready > date || !portion.left) continue;
     const take = Math.min(portion.left, amount);
+    const age = Math.max(0, daysBetween(portion.ready, date));
+    weightedFresh += take * freshnessScore(age);
+    weightedAge += take * age;
+    taken = round(taken + take);
     portion.left = round(portion.left - take);
     amount = round(amount - take);
   }
-  return amount;
+  return {
+    short: amount,
+    freshness: taken > 0 ? round(weightedFresh / taken) : null,
+    age: taken > 0 ? round(weightedAge / taken) : null,
+  };
+}
+function readyFreshness(queue: Portion[], date: string) {
+  let total = 0;
+  let weightedFresh = 0;
+  let weightedAge = 0;
+  for (const portion of queue) {
+    if (portion.ready > date || !portion.left) continue;
+    const age = Math.max(0, daysBetween(portion.ready, date));
+    weightedFresh += portion.left * freshnessScore(age);
+    weightedAge += portion.left * age;
+    total = round(total + portion.left);
+  }
+  return {
+    freshness: total > 0 ? round(weightedFresh / total) : null,
+    age: total > 0 ? round(weightedAge / total) : null,
+  };
 }
 // Actual inventory is based only on logged batches. Unlogged past plans never become inventory.
 export function simulate(s: State, today: string, horizon = 60) {
-  const p = s.plan,
-    use = daily(p);
+  const p = s.plan;
   const lot = s.lots.find((l) => l.id === p.lot)!;
   let green = stock(s, lot);
   const queue: Portion[] = s.roasts
@@ -259,11 +721,11 @@ export function simulate(s: State, today: string, horizon = 60) {
     date < today;
     date = add(date, 1)
   ) {
-    consume(queue, date, s.usage[date] ?? use);
+    consume(queue, date, s.usage[date] ?? dailyFor(p, date));
     if (!queue.some((q) => q.left > 0)) break;
   }
   const logged = s.usage[today] !== undefined;
-  const todayShort = logged ? consume(queue, today, s.usage[today]) : 0;
+  const todayConsume = logged ? consume(queue, today, s.usage[today]) : null;
   const left = new Map(queue.map((q) => [q.id!, q.left]));
   const ready = round(
     sum(queue.filter((q) => q.ready <= today).map((q) => q.left)),
@@ -295,8 +757,14 @@ export function simulate(s: State, today: string, horizon = 60) {
         left: round(possible * output(p)),
       });
     }
-    const amount = s.usage[date] ?? use;
-    const short = i === 0 && logged ? todayShort : consume(queue, date, amount);
+    const amount = s.usage[date] ?? dailyFor(p, date);
+    const res =
+      i === 0 && todayConsume ? todayConsume : consume(queue, date, amount);
+    const short = res.short;
+    const fallbackFresh =
+      res.freshness === null ? readyFreshness(queue, date) : null;
+    const freshness = res.freshness ?? fallbackFresh!.freshness;
+    const brewAge = res.age ?? fallbackFresh!.age;
     const ready = round(
       sum(queue.filter((q) => q.ready <= date).map((q) => q.left)),
     );
@@ -312,6 +780,8 @@ export function simulate(s: State, today: string, horizon = 60) {
       consumed: round(amount - short),
       planned,
       possible,
+      freshness,
+      brewAge,
     });
   }
   return {
@@ -327,10 +797,18 @@ export function simulate(s: State, today: string, horizon = 60) {
   };
 }
 export type Simulation = ReturnType<typeof simulate>;
-export function updatePlan(s: State, plan: Plan, today: string) {
-  const usage = { ...s.usage };
-  if (daily(plan) !== daily(s.plan)) {
-    for (let d = s.start; d < today; d = add(d, 1)) usage[d] ??= daily(s.plan);
+function consumptionChanged(a: Plan, b: Plan): boolean {
+  for (let w = 0; w < 7; w++) {
+    if (dailyForWeekday(a, w) !== dailyForWeekday(b, w)) return true;
   }
-  return { ...s, usage, plan };
+  return false;
+}
+export function updatePlan(s: State, nextPlan: Plan, today: string) {
+  const normalized = normalizePlan(nextPlan);
+  const usage = { ...s.usage };
+  if (consumptionChanged(normalized, s.plan)) {
+    for (let d = s.start; d < today; d = add(d, 1))
+      usage[d] ??= dailyFor(s.plan, d);
+  }
+  return { ...s, usage, plan: normalized };
 }

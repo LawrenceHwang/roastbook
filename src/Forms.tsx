@@ -15,6 +15,8 @@ import {
   round,
   add,
   daily,
+  dailyFor,
+  estimateRoastedWeight,
   fmt,
   loss,
   num,
@@ -27,8 +29,12 @@ import {
   toGrams,
   unitSymbol,
   updatePlan,
+  validatePlan,
+  weeklyNeed,
   weight,
   weightFactor,
+  type ConsumptionMode,
+  type PlanValidation,
   type State,
   type Roast,
   type Lot,
@@ -57,6 +63,7 @@ type Numeric = {
   min?: number;
   max?: number;
   step?: number;
+  invalid?: boolean;
 };
 export function NumberBox({
   label,
@@ -65,6 +72,7 @@ export function NumberBox({
   min = 0,
   max = 1000000,
   step = 0.1,
+  invalid,
 }: Numeric) {
   return (
     <Label label={label}>
@@ -74,6 +82,7 @@ export function NumberBox({
         max={max}
         step={step}
         required
+        aria-invalid={invalid || undefined}
         value={Number.isNaN(value) ? "" : value}
         onChange={(e) => onChange(e.target.valueAsNumber)}
       />
@@ -88,6 +97,9 @@ function WeightInput({
   max,
   onChange,
   inputRef,
+  invalid,
+  required = true,
+  placeholder,
 }: {
   value: number;
   unit: Unit;
@@ -96,6 +108,9 @@ function WeightInput({
   max: number;
   onChange: (grams: number) => void;
   inputRef?: Ref<HTMLInputElement>;
+  invalid?: boolean;
+  required?: boolean;
+  placeholder?: string;
 }) {
   const factor = weightFactor(unit, scale);
   const step = unit === "metric" ? 0.1 : 0.01;
@@ -119,13 +134,14 @@ function WeightInput({
       return;
     }
     const parsed = text.trim() === "" ? NaN : Number(text);
+    const tolerance = unit === "metric" ? 0.001 : 0.006 * factor;
     const matches =
       (Number.isNaN(value) && Number.isNaN(parsed)) ||
       (Number.isFinite(value) &&
         Number.isFinite(parsed) &&
-        Math.abs(toGrams(parsed, unit, scale) - value) < 0.05);
+        Math.abs(toGrams(parsed, unit, scale) - value) < tolerance);
     if (!matches) setText(format(value));
-  }, [value, unit, scale]);
+  }, [value, unit, scale, factor]);
   return (
     <input
       ref={inputRef}
@@ -133,7 +149,9 @@ function WeightInput({
       min={minDisplay}
       max={maxDisplay}
       step={step}
-      required
+      required={required}
+      placeholder={placeholder}
+      aria-invalid={invalid || undefined}
       value={text}
       onChange={(e) => {
         const next = e.target.value;
@@ -153,6 +171,9 @@ function WeightBox({
   min = 0,
   max,
   onChange,
+  invalid,
+  required = true,
+  placeholder,
 }: {
   label: string;
   value: number;
@@ -161,6 +182,9 @@ function WeightBox({
   min?: number;
   max: number;
   onChange: (grams: number) => void;
+  invalid?: boolean;
+  required?: boolean;
+  placeholder?: string;
 }) {
   return (
     <Label label={`${label} (${unitSymbol(unit, scale)})`}>
@@ -171,6 +195,9 @@ function WeightBox({
         min={min}
         max={max}
         onChange={onChange}
+        invalid={invalid}
+        required={required}
+        placeholder={placeholder}
       />
     </Label>
   );
@@ -200,11 +227,15 @@ export function PlanFields({
   s,
   p,
   set,
+  validation: providedValidation,
 }: {
   s: State;
   p: Plan;
   set: (p: Plan) => void;
+  validation?: PlanValidation;
 }) {
+  const validation = providedValidation ?? validatePlan(p, s.unit);
+  const bad = (field: string) => validation.fields.has(field);
   const change = (id: keyof Plan) => (n: number) => set({ ...p, [id]: n });
   const focusNext = useRef(false);
   const lastBrew = useRef<HTMLInputElement>(null);
@@ -226,57 +257,144 @@ export function PlanFields({
     if (p.brews.length <= 1) return;
     set({ ...p, brews: p.brews.filter((_, i) => i !== index) });
   };
+  const weeklyMode = p.consumptionMode === "weekly";
+  const rawDaily = sum(p.brews);
+  const baseDaily = Number.isFinite(rawDaily)
+    ? Math.min(LIMITS.maxDailyUsage, Math.max(0, round(rawDaily)))
+    : 0;
+  const dayAmounts =
+    p.dailyByDay && p.dailyByDay.length === 7
+      ? p.dailyByDay
+      : Array<number>(7).fill(baseDaily);
+  const setMode = (mode: ConsumptionMode) => {
+    if (mode === p.consumptionMode) return;
+    if (mode === "weekly") {
+      set({
+        ...p,
+        consumptionMode: "weekly",
+        dailyByDay:
+          p.dailyByDay && p.dailyByDay.length === 7
+            ? p.dailyByDay
+            : Array<number>(7).fill(baseDaily),
+      });
+    } else {
+      set({ ...p, consumptionMode: "daily" });
+    }
+  };
+  const setDayAmount = (dayIndex: number, value: number) => {
+    set({
+      ...p,
+      consumptionMode: "weekly",
+      dailyByDay: dayAmounts.map((n, k) => (k === dayIndex ? value : n)),
+    });
+  };
   const multi = p.brews.length > 1;
   const smallUnit = unitSymbol(s.unit, "small");
+  const consumptionValid = weeklyMode
+    ? !dayAmounts.some((_, j) => bad(`daily-${j}`))
+    : !p.brews.some((_, i) => bad(`brew-${i}`));
   return (
     <>
       <div className="heading subhead">
         <h3>Daily consumption</h3>
+        {!weeklyMode && (
+          <button
+            type="button"
+            className="link"
+            onClick={addBrew}
+            disabled={p.brews.length >= LIMITS.maxBrews}
+          >
+            <Plus />
+            Add brew
+          </button>
+        )}
+      </div>
+      <div
+        className="mode-toggle"
+        role="group"
+        aria-label="Consumption schedule mode"
+      >
         <button
           type="button"
-          className="link"
-          onClick={addBrew}
-          disabled={p.brews.length >= LIMITS.maxBrews}
+          aria-pressed={!weeklyMode}
+          onClick={() => setMode("daily")}
         >
-          <Plus />
-          Add brew
+          Every day
+        </button>
+        <button
+          type="button"
+          aria-pressed={weeklyMode}
+          onClick={() => setMode("weekly")}
+        >
+          By day of week
         </button>
       </div>
-      <div className="fields">
-        {p.brews.map((grams, i) => (
-          <label className={multi ? "" : "wide"} key={i}>
-            <span className="field-head">
-              <span>
-                {multi
-                  ? `Brew ${i + 1} (${smallUnit})`
-                  : `Daily total (${smallUnit})`}
-              </span>
-              {multi && (
-                <button
-                  type="button"
-                  className="remove-brew"
-                  aria-label={`Remove brew ${i + 1}`}
-                  onClick={() => removeBrew(i)}
-                >
-                  <X />
-                </button>
-              )}
-            </span>
-            <WeightInput
-              inputRef={i === p.brews.length - 1 ? lastBrew : undefined}
-              value={grams}
-              unit={s.unit}
-              min={0}
-              max={LIMITS.maxBrewGrams}
-              onChange={(v) => setBrew(i, v)}
-            />
-          </label>
-        ))}
-      </div>
-      {multi && Number.isFinite(daily(p)) && (
-        <div className="brew-total">
-          Total: {weight(daily(p), s.unit)} / day
-        </div>
+      {weeklyMode ? (
+        <>
+          <div className="week-dose">
+            {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d, i) => {
+              const j = (i + 1) % 7;
+              return (
+                <Label label={`${d} (${smallUnit})`} key={d}>
+                  <WeightInput
+                    value={dayAmounts[j]}
+                    unit={s.unit}
+                    min={0}
+                    max={LIMITS.maxDailyUsage}
+                    invalid={bad(`daily-${j}`)}
+                    onChange={(v) => setDayAmount(j, v)}
+                  />
+                </Label>
+              );
+            })}
+          </div>
+          {consumptionValid && Number.isFinite(weeklyNeed(p)) && (
+            <div className="brew-total">
+              Total: {weight(weeklyNeed(p), s.unit)} / week · avg{" "}
+              {weight(daily(p), s.unit)} / day
+            </div>
+          )}
+        </>
+      ) : (
+        <>
+          <div className="fields">
+            {p.brews.map((grams, i) => (
+              <label className={multi ? "" : "wide"} key={i}>
+                <span className="field-head">
+                  <span>
+                    {multi
+                      ? `Brew ${i + 1} (${smallUnit})`
+                      : `Daily total (${smallUnit})`}
+                  </span>
+                  {multi && (
+                    <button
+                      type="button"
+                      className="remove-brew"
+                      aria-label={`Remove brew ${i + 1}`}
+                      onClick={() => removeBrew(i)}
+                    >
+                      <X />
+                    </button>
+                  )}
+                </span>
+                <WeightInput
+                  inputRef={i === p.brews.length - 1 ? lastBrew : undefined}
+                  value={grams}
+                  unit={s.unit}
+                  min={0}
+                  max={LIMITS.maxBrewGrams}
+                  invalid={bad(`brew-${i}`)}
+                  onChange={(v) => setBrew(i, v)}
+                />
+              </label>
+            ))}
+          </div>
+          {multi && consumptionValid && Number.isFinite(daily(p)) && (
+            <div className="brew-total">
+              Total: {weight(daily(p), s.unit)} / day
+            </div>
+          )}
+        </>
       )}
       <h3>Roast settings</h3>
       <div className="fields">
@@ -287,6 +405,7 @@ export function PlanFields({
           unit={s.unit}
           min={0.1}
           max={LIMITS.maxBatchGreen}
+          invalid={bad("green")}
           onChange={change("green")}
         />
         <NumberBox
@@ -294,6 +413,7 @@ export function PlanFields({
           value={p.loss}
           max={LIMITS.maxLossPct}
           step={0.001}
+          invalid={bad("loss")}
           onChange={change("loss")}
         />
         <NumberBox
@@ -302,6 +422,7 @@ export function PlanFields({
           max={LIMITS.maxRestDays}
           step={1}
           value={p.rest}
+          invalid={bad("rest")}
           onChange={change("rest")}
         />
         <NumberBox
@@ -310,6 +431,7 @@ export function PlanFields({
           max={LIMITS.maxLeadDays}
           step={1}
           value={p.lead}
+          invalid={bad("lead")}
           onChange={change("lead")}
         />
       </div>
@@ -325,6 +447,7 @@ export function PlanFields({
                 max={LIMITS.maxBatchesPerDay}
                 step={1}
                 required
+                aria-invalid={bad(`batch-${j}`) || undefined}
                 value={Number.isNaN(p.days[j]) ? "" : p.days[j]}
                 onChange={(e) =>
                   set({
@@ -339,12 +462,18 @@ export function PlanFields({
           );
         })}
       </div>
-      <div className="summary">
-        {Number.isFinite(sum(p.days) * output(p) + daily(p)) && (
-          <>
+      <div className="plan-slot">
+        {validation.valid ? (
+          <div className="summary">
             {weight(sum(p.days) * output(p), s.unit)} roasted ·{" "}
-            {weight(7 * daily(p), s.unit)} needed per week
-          </>
+            {weight(weeklyNeed(p), s.unit)} needed per week
+          </div>
+        ) : (
+          <div className="field-errors" role="alert">
+            {validation.errors.map((msg) => (
+              <p key={msg}>{msg}</p>
+            ))}
+          </div>
         )}
       </div>
     </>
@@ -416,22 +545,28 @@ export default function Forms({
     },
   );
   const [date, setDate] = useState(today);
-  const [use, setUse] = useState(s.usage[today] ?? daily(p));
+  const estimateFor = (d: string) =>
+    /^\d{4}-\d{2}-\d{2}$/.test(d) ? dailyFor(p, d) : daily(p);
+  const [use, setUse] = useState(s.usage[today] ?? dailyFor(p, today));
   const [r, setR] = useState<Roast>(
-    existing ?? {
-      id: Math.max(0, ...s.roasts.map((r) => r.id)) + 1,
-      lot: p.lot,
-      green: p.green,
-      out: NaN,
-      date: today,
-      profile: s.roasts.at(-1)?.profile ?? "Standard",
-      level: s.roasts.at(-1)?.level ?? 2,
-      notes: "",
-      duration: 0,
-      crack: 0,
-      rest: p.rest,
-      curve: [],
-    },
+    existing
+      ? panel.kind === "roast" && existing.estimated
+        ? { ...existing, out: NaN }
+        : existing
+      : {
+          id: Math.max(0, ...s.roasts.map((r) => r.id)) + 1,
+          lot: p.lot,
+          green: p.green,
+          out: NaN,
+          date: today,
+          profile: s.roasts.at(-1)?.profile ?? "Standard",
+          level: s.roasts.at(-1)?.level ?? 2,
+          notes: "",
+          duration: 0,
+          crack: 0,
+          rest: p.rest,
+          curve: [],
+        },
   );
   const [crack, setCrack] = useState(r.crack ? time(r.crack) : "");
   const [end, setEnd] = useState(r.duration ? time(r.duration) : "");
@@ -535,12 +670,17 @@ export default function Forms({
     remove: ReactNode = null,
     action = () => {};
   switch (panel.kind) {
-    case "plan":
+    case "plan": {
+      const planCheck = validatePlan(p, s.unit);
       title = "Edit plan";
       submit = "Save plan";
-      body = <PlanFields s={s} p={p} set={setP} />;
-      action = () => commit(updatePlan(s, p, today), "Plan updated");
+      body = <PlanFields s={s} p={p} set={setP} validation={planCheck} />;
+      action = () => {
+        if (!planCheck.valid) throw Error(planCheck.errors[0]);
+        commit(updatePlan(s, p, today), "Plan updated");
+      };
       break;
+    }
     case "use":
       title = "Log consumption";
       submit = "Save consumption";
@@ -548,14 +688,15 @@ export default function Forms({
         <>
           <p>
             Enter the total used for this day. This replaces the{" "}
-            {weight(daily(p), s.unit)} daily estimate. Enter 0 for a day off.
+            {weight(estimateFor(date), s.unit)} daily estimate. Enter 0 for a
+            day off.
           </p>
           <div className="fields">
             {dateField(
               date,
               (d) => {
                 setDate(d);
-                setUse(s.usage[d] ?? daily(p));
+                setUse(s.usage[d] ?? estimateFor(d));
               },
               "Date",
               s.start <= today ? s.start : today,
@@ -627,7 +768,7 @@ export default function Forms({
           {s.lots.find((l) => l.id === entry.lot)?.opening === null && (
             <small>
               Opening stock is unset. This delivery will start the balance at{" "}
-              {weight(entry.amount || 0, s.unit)}.
+              {weight(entry.amount > 0 ? entry.amount : 0, s.unit)}.
             </small>
           )}
         </>
@@ -728,7 +869,31 @@ export default function Forms({
         );
       };
       break;
-    case "roast":
+    case "roast": {
+      const hasGreen = r.green > 0 && r.green <= LIMITS.maxBatchGreen;
+      const keepExistingEstimate =
+        Boolean(existing?.estimated) &&
+        r.green === existing!.green &&
+        r.lot === existing!.lot &&
+        r.level === existing!.level &&
+        r.profile.trim().toLowerCase() ===
+          existing!.profile.trim().toLowerCase();
+      const estimate = hasGreen
+        ? keepExistingEstimate
+          ? {
+              out: existing!.out,
+              loss: round(loss(existing!)),
+              source: "kept estimate",
+            }
+          : estimateRoastedWeight(s, {
+              id: existing?.id,
+              lot: r.lot,
+              profile: r.profile,
+              level: r.level,
+              green: r.green,
+            })
+        : null;
+      const hasOut = !Number.isNaN(r.out);
       title = existing ? "Edit roast" : "Log roast";
       submit = existing ? "Save changes" : "Save roast";
       body = (
@@ -778,6 +943,10 @@ export default function Forms({
                   ? Math.min(r.green, LIMITS.maxBatchGreen)
                   : LIMITS.maxBatchGreen
               }
+              required={false}
+              placeholder={
+                estimate ? `Est. ${weight(estimate.out, s.unit)}` : "Optional"
+              }
               onChange={(out) => setR({ ...r, out })}
             />
             <NumberBox
@@ -817,17 +986,20 @@ export default function Forms({
               />
             </Label>
           </div>
-          {r.green > 0 &&
-            r.out > 0 &&
-            r.out <= r.green &&
-            Number.isFinite(loss(r)) &&
+          {hasGreen &&
             r.date &&
             r.rest >= 0 &&
-            r.rest <= LIMITS.maxRestDays && (
+            r.rest <= LIMITS.maxRestDays &&
+            (hasOut && r.out > 0 && r.out <= r.green && Number.isFinite(loss(r)) ? (
               <div className="summary">
                 {num(loss(r), 2)}% loss · Ready {fmt(add(r.date, r.rest))}
               </div>
-            )}
+            ) : !hasOut && estimate ? (
+              <div className="summary">
+                Est. {weight(estimate.out, s.unit)} (~{num(estimate.loss, 2)}%
+                loss · {estimate.source}) · Ready {fmt(add(r.date, r.rest))}
+              </div>
+            ) : null)}
         </>
       );
       if (existing)
@@ -841,13 +1013,21 @@ export default function Forms({
         );
       action = () => {
         if (!r.profile.trim()) throw Error("Enter a roast profile name.");
-        if (r.out > r.green)
+        if (!hasGreen) throw Error("Enter a valid green weight.");
+        if (hasOut && (r.out <= 0 || r.out > LIMITS.maxBatchGreen))
+          throw Error(
+            "Enter a valid roasted weight, or leave it blank to estimate.",
+          );
+        if (hasOut && r.out > r.green)
           throw Error("Roasted weight cannot exceed green weight.");
         const others = s.roasts.filter((b) => b.id !== existing?.id);
         if (others.some((b) => b.id === r.id))
           throw Error("This batch number is already in the log.");
-        const data = {
-          ...r,
+        const { estimated: _prevEst, ...restRoast } = r;
+        const data: Roast = {
+          ...restRoast,
+          out: hasOut ? r.out : estimate!.out,
+          ...(hasOut ? {} : { estimated: true }),
           crack: crack === time(r.crack) ? r.crack : parseTime(crack),
           duration: end === time(r.duration) ? r.duration : parseTime(end),
         };
@@ -859,6 +1039,7 @@ export default function Forms({
         );
       };
       break;
+    }
     case "details": {
       const coffee = s.lots.find((l) => l.id === r.lot)!;
       title = "Batch #" + r.id;
@@ -876,9 +1057,19 @@ export default function Forms({
               ["Profile", r.profile + " · " + r.level],
               [
                 "Green → roasted",
-                weight(r.green, s.unit) + " → " + weight(r.out, s.unit),
+                weight(r.green, s.unit) +
+                  " → " +
+                  (r.estimated ? "~" : "") +
+                  weight(r.out, s.unit) +
+                  (r.estimated ? " (est.)" : ""),
               ],
-              ["Loss", num(loss(r), 2) + "%"],
+              [
+                "Loss",
+                (r.estimated ? "~" : "") +
+                  num(loss(r), 2) +
+                  "%" +
+                  (r.estimated ? " (est.)" : ""),
+              ],
               ["Ready", fmt(readyOn(r)) + " · " + r.rest + "d rest"],
               ["Remaining", weight(sim.left.get(r.id) ?? 0, s.unit)],
               ["First crack", r.crack ? time(r.crack) : "—"],

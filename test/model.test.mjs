@@ -4,17 +4,32 @@ import {
   GRAMS_PER_LB,
   GRAMS_PER_OZ,
   LIMITS,
+  PLANNER_DEFAULTS,
+  defaultPlan,
+  defaultPlannerState,
   fromGrams,
   initial,
+  isValidPlan,
+  loadPlannerState,
+  plansEqual,
+  serializePlannerState,
   stock,
   simulate,
   toGrams,
   updatePlan,
+  validatePlan,
   schema,
   add,
   daily,
+  dailyFor,
+  estimateRoastedWeight,
+  freshnessScore,
+  freshnessLabel,
+  FRESHNESS_STALE_DAYS,
+  normalizePlan,
   output,
   localDay,
+  weeklyNeed,
   weight,
   weightParts,
 } from "../src/model.ts";
@@ -256,4 +271,368 @@ test("metric and imperial weight formatting, conversions and schema defaults", (
     Math.abs(toGrams(1, "imperial", "large") - GRAMS_PER_LB) < 0.001,
     true,
   );
+});
+test("planner settings persist across roundtrips, sanitize stale data, and reset to defaults", () => {
+  const s = fixture();
+  const defaults = defaultPlan(s.lots[0].id);
+  assert.equal(plansEqual(defaults, initial(today).plan), true);
+  assert.equal(
+    plansEqual(
+      { ...defaults, overrides: { [day(2)]: 1, [day(1)]: 0 } },
+      { ...defaults, overrides: { [day(1)]: 0, [day(2)]: 1 } },
+    ),
+    true,
+  );
+  assert.equal(plansEqual({ ...defaults, green: NaN }, defaults), false);
+  assert.equal(isValidPlan(defaults), true);
+  assert.equal(isValidPlan({ ...defaults, green: NaN }), false);
+
+  const edited = {
+    draft: { ...s.plan, brews: [18, 18], green: 120, overrides: { [day(2)]: 0 } },
+    range: 30,
+    limit: 60,
+    customDay: day(5),
+    customCount: 2,
+    series: { ready: true, resting: false, short: true },
+  };
+  const saved = serializePlannerState(edited, s.plan, today);
+  assert.equal(typeof saved, "string");
+  assert.deepEqual(loadPlannerState(s, today, saved), edited);
+
+  // Returns null when state matches saved plan and default view settings.
+  const clean = {
+    draft: s.plan,
+    range: PLANNER_DEFAULTS.range,
+    limit: PLANNER_DEFAULTS.limit,
+    customDay: today,
+    customCount: PLANNER_DEFAULTS.customCount,
+    series: { ready: true, resting: true, short: true },
+  };
+  assert.equal(serializePlannerState(clean, s.plan, today), null);
+
+  // Toggling a chart series alone still persists.
+  const seriesOnly = {
+    ...clean,
+    series: { ready: false, resting: true, short: true },
+  };
+  const seriesSaved = serializePlannerState(seriesOnly, s.plan, today);
+  assert.equal(typeof seriesSaved, "string");
+  assert.deepEqual(loadPlannerState(s, today, seriesSaved), seriesOnly);
+
+  // Skips serialization while draft is temporarily invalid (e.g. cleared input).
+  assert.equal(
+    serializePlannerState({ ...edited, draft: { ...edited.draft, green: NaN } }, s.plan, today),
+    undefined,
+  );
+
+  // Sanitizes deleted lot and stale customDay on load.
+  const staleLotRaw = JSON.stringify({
+    draft: { ...edited.draft, lot: "deleted-lot" },
+    range: 60,
+    limit: 60,
+    customDay: add(today, -2),
+    customCount: 1,
+  });
+  const loaded = loadPlannerState(s, today, staleLotRaw);
+  assert.equal(loaded.draft.lot, s.plan.lot);
+  assert.equal(loaded.customDay, today);
+  assert.equal(loaded.range, 60);
+  assert.equal(loaded.limit, 60);
+  assert.deepEqual(loaded.series, { ready: true, resting: true, short: true });
+
+  // Falls back safely on corrupt JSON.
+  assert.deepEqual(loadPlannerState(s, today, "{not-json"), clean);
+
+  // defaultPlannerState resets plan and view settings to defaults using the first lot.
+  const reset = defaultPlannerState(s, today);
+  assert.equal(plansEqual(reset.draft, defaults), true);
+  assert.equal(reset.range, 14);
+  assert.equal(reset.limit, 14);
+  assert.equal(reset.customDay, today);
+  assert.equal(reset.customCount, 0);
+  assert.deepEqual(reset.series, { ready: true, resting: true, short: true });
+});
+test("day-of-week consumption mode simulates per-weekday amounts while keeping daily mode default", () => {
+  // 2030-01-07 is a Monday (weekday === 1).
+  const s = fixture();
+  assert.equal(s.plan.consumptionMode, "daily");
+  assert.equal(weeklyNeed(s.plan), 175);
+
+  // Legacy data without consumptionMode parses as daily mode.
+  const legacy = JSON.parse(JSON.stringify(s));
+  delete legacy.plan.consumptionMode;
+  assert.equal(schema.parse(legacy).plan.consumptionMode, "daily");
+
+  // Weekly mode requires dailyByDay of length 7.
+  assert.equal(
+    schema.safeParse({
+      ...s,
+      plan: { ...s.plan, consumptionMode: "weekly" },
+    }).success,
+    false,
+  );
+
+  // Sunday = 25g, Monday = 50g, Tue-Sat = 20g => 175g/week (same 25g average, different daily pattern).
+  const weeklyPlan = {
+    ...s.plan,
+    consumptionMode: "weekly",
+    dailyByDay: [25, 50, 20, 20, 20, 20, 20],
+  };
+  assert.equal(isValidPlan(weeklyPlan), true);
+  assert.equal(weeklyNeed(weeklyPlan), 175);
+  assert.equal(daily(weeklyPlan), 25);
+  assert.equal(dailyFor(weeklyPlan, today), 50); // Monday
+  assert.equal(dailyFor(weeklyPlan, day(1)), 20); // Tuesday
+  assert.equal(dailyFor(weeklyPlan, day(6)), 25); // Sunday
+
+  // Switching to weekly mode and changing Monday's dose freezes past estimates accurately.
+  const updated = updatePlan(s, weeklyPlan, day(4));
+  assert.equal(updated.usage[today], 25);
+  assert.equal(updated.usage[day(3)], 25);
+
+  // Simulating from day(0) (Monday) with ready stock verifies Mon=50g, Tue=20g, ..., Sun=25g.
+  const readyState = schema.parse({
+    ...s,
+    roasts: [{ ...s.roasts[0], rest: 0, out: 100 }],
+    plan: { ...weeklyPlan, days: [0, 0, 0, 0, 0, 0, 0] },
+  });
+  const sim = simulate(readyState, today, 7);
+  assert.equal(sim.days[0].consumed, 50); // Mon: 50g -> 50g left
+  assert.equal(sim.days[0].ready, 50);
+  assert.equal(sim.days[1].consumed, 20); // Tue: 20g -> 30g left
+  assert.equal(sim.days[2].consumed, 20); // Wed: 20g -> 10g left
+  assert.equal(sim.days[3].consumed, 10); // Thu: 20g needed, only 10g left -> 10g short
+  assert.equal(sim.days[3].short, 10);
+  assert.equal(sim.days.filter((d) => d.short > 0).length, 4); // Thu, Fri, Sat, Sun run out
+
+  // Planner persistence roundtrips weekly mode, and normalizePlan cleans inactive fields.
+  const plannerSaved = serializePlannerState(
+    {
+      draft: { ...weeklyPlan, brews: [NaN] },
+      range: 14,
+      limit: 14,
+      customDay: today,
+      customCount: 0,
+      series: { ready: true, resting: true, short: true },
+    },
+    s.plan,
+    today,
+  );
+  assert.equal(typeof plannerSaved, "string");
+  const reloaded = loadPlannerState(s, today, plannerSaved);
+  assert.equal(reloaded.draft.consumptionMode, "weekly");
+  assert.deepEqual(reloaded.draft.dailyByDay, [25, 50, 20, 20, 20, 20, 20]);
+
+  const backToDaily = normalizePlan({
+    ...weeklyPlan,
+    consumptionMode: "daily",
+    dailyByDay: [NaN, 50, 20, 20, 20, 20, 20],
+  });
+  assert.equal(backToDaily.consumptionMode, "daily");
+  assert.equal(backToDaily.dailyByDay, undefined);
+  assert.equal(plansEqual(backToDaily, s.plan), true);
+});
+test("validatePlan flags every invalid field with specific messages in metric and imperial", () => {
+  const base = defaultPlan();
+  assert.equal(validatePlan(base).valid, true);
+  assert.equal(validatePlan(base).fields.size, 0);
+
+  // Weekly batch exceeding maxBatchesPerDay (e.g. Wed = 123)
+  const badBatch = validatePlan({ ...base, days: [0, 0, 0, 123, 0, 0, 2] });
+  assert.equal(badBatch.valid, false);
+  assert.equal(badBatch.fields.has("batch-3"), true);
+  assert.match(badBatch.errors[0], /Weekly batches \(Wed\).*0 to 20/);
+
+  // Non-integer rest/lead and negative/excess loss & green
+  const badRoast = validatePlan(
+    { ...base, green: 6000, loss: 100, rest: 1.5, lead: -1 },
+    "imperial",
+  );
+  assert.equal(badRoast.valid, false);
+  assert.deepEqual(
+    [...badRoast.fields].sort(),
+    ["green", "lead", "loss", "rest"],
+  );
+  assert.ok(badRoast.errors.some((e) => e.includes("176.36 oz")));
+
+  // Invalid brew in daily mode vs invalid weekday in weekly mode
+  const badBrew = validatePlan({ ...base, brews: [25, 600] }, "metric");
+  assert.equal(badBrew.valid, false);
+  assert.equal(badBrew.fields.has("brew-1"), true);
+  assert.match(badBrew.errors[0], /Each brew.*500 g/);
+
+  const badWeekly = validatePlan({
+    ...base,
+    consumptionMode: "weekly",
+    dailyByDay: [25, -5, 25, NaN, 25, 25, 25],
+  });
+  assert.equal(badWeekly.valid, false);
+  assert.equal(badWeekly.fields.has("daily-1"), true);
+  assert.equal(badWeekly.fields.has("daily-3"), true);
+  assert.match(badWeekly.errors[0], /Mon, Wed/);
+
+  // Invalid one-off override count
+  const badOverride = validatePlan({
+    ...base,
+    overrides: { [today]: 25 },
+  });
+  assert.equal(badOverride.valid, false);
+  assert.equal(badOverride.fields.has("overrides"), true);
+});
+test("freshness starts at 100 after resting, decays monotonically and hits 0 at 14 weeks", () => {
+  assert.equal(FRESHNESS_STALE_DAYS, 98);
+  assert.equal(freshnessScore(-3), 100);
+  assert.equal(freshnessScore(0), 100);
+  assert.equal(freshnessScore(98), 0);
+  assert.equal(freshnessScore(200), 0);
+  let prev = 100;
+  for (let d = 1; d <= 98; d++) {
+    const v = freshnessScore(d);
+    assert.ok(v <= prev && v >= 0, `day ${d}`);
+    prev = v;
+  }
+  assert.ok(freshnessScore(14) > 55 && freshnessScore(14) < 65);
+  assert.equal(freshnessLabel(100), "Peak");
+  assert.equal(freshnessLabel(40), "Fresh");
+  assert.equal(freshnessLabel(15), "Fading");
+  assert.equal(freshnessLabel(0), "Stale");
+
+  // Simulation: a ready batch aged 0 days on day 0 gets freshness 100; days with nothing ready get null.
+  const s = fixture();
+  s.roasts = [{ ...s.roasts[0], rest: 0, green: 600, out: 500 }];
+  const x = simulate(schema.parse(s), today, 10);
+  assert.equal(x.days[0].freshness, 100);
+  assert.equal(x.days[0].brewAge, 0);
+  assert.ok(x.days[5].freshness < x.days[0].freshness);
+  const empty = simulate(initial(today), today, 3);
+  assert.equal(empty.days[0].freshness, null);
+});
+test("estimateRoastedWeight prioritizes profile/level, profile, lot, then plan default and ignores estimated roasts", () => {
+  const s = initial(today);
+  s.plan.loss = 14;
+  s.lots.push({ id: "lot2", name: "Kenya", process: "Washed", opening: 500 });
+
+  // No measured roasts yet -> plan default (14%)
+  const fromPlan = estimateRoastedWeight(s, {
+    lot: "default",
+    profile: "Light",
+    level: 2,
+    green: 120,
+  });
+  assert.equal(fromPlan.loss, 14);
+  assert.equal(fromPlan.out, 103.2);
+  assert.equal(fromPlan.source, "plan default");
+
+  // Add an estimated roast -> should be ignored for future estimates
+  s.roasts.push({
+    id: 1,
+    lot: "default",
+    date: today,
+    green: 100,
+    out: 80,
+    estimated: true,
+    rest: 3,
+    profile: "Light",
+    level: 2,
+    notes: "",
+    duration: 0,
+    crack: 0,
+    curve: [],
+  });
+  assert.equal(schema.safeParse(s).success, true);
+  assert.equal(
+    estimateRoastedWeight(s, {
+      lot: "default",
+      profile: "Light",
+      level: 2,
+      green: 100,
+    }).source,
+    "plan default",
+  );
+
+  // Add a measured roast on the same lot with a different profile (12% loss)
+  s.roasts.push({
+    ...s.roasts[0],
+    id: 2,
+    estimated: undefined,
+    profile: "Medium",
+    level: 3,
+    green: 100,
+    out: 88,
+  });
+  const fromLot = estimateRoastedWeight(s, {
+    lot: "default",
+    profile: "Light",
+    level: 2,
+    green: 100,
+  });
+  assert.equal(fromLot.loss, 12);
+  assert.equal(fromLot.out, 88);
+  assert.equal(fromLot.source, "lot avg");
+
+  // Add a measured roast with the same profile ("light", case-insensitive) at level 4 (16% loss)
+  s.roasts.push({
+    ...s.roasts[0],
+    id: 3,
+    lot: "lot2",
+    estimated: undefined,
+    profile: "light",
+    level: 4,
+    green: 100,
+    out: 84,
+  });
+  const fromProfile = estimateRoastedWeight(s, {
+    lot: "default",
+    profile: "Light",
+    level: 2,
+    green: 100,
+  });
+  assert.equal(fromProfile.loss, 16);
+  assert.equal(fromProfile.out, 84);
+  assert.equal(fromProfile.source, "profile avg");
+
+  // Add two measured roasts with the same profile and nearby levels (2.0 -> 11%, 2.4 -> 13% => avg 12%)
+  s.roasts.push(
+    {
+      ...s.roasts[0],
+      id: 4,
+      lot: "lot2",
+      estimated: undefined,
+      profile: "Light",
+      level: 2.0,
+      green: 100,
+      out: 89,
+    },
+    {
+      ...s.roasts[0],
+      id: 5,
+      lot: "lot2",
+      estimated: undefined,
+      profile: "Light",
+      level: 2.4,
+      green: 100,
+      out: 87,
+    },
+  );
+  const fromProfileAndLevel = estimateRoastedWeight(s, {
+    lot: "default",
+    profile: "Light",
+    level: 2.2,
+    green: 120,
+  });
+  assert.equal(fromProfileAndLevel.loss, 12);
+  assert.equal(fromProfileAndLevel.out, 105.6);
+  assert.equal(fromProfileAndLevel.source, "2 matching roasts");
+
+  // Excludes own id when editing batch #4
+  const editingFour = estimateRoastedWeight(s, {
+    id: 4,
+    lot: "lot2",
+    profile: "Light",
+    level: 2.0,
+    green: 100,
+  });
+  assert.equal(editingFour.loss, 13);
+  assert.equal(editingFour.out, 87);
+  assert.equal(editingFour.source, "matching roast");
 });

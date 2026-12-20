@@ -1,4 +1,10 @@
-import { useState, useEffect, useMemo } from "react";
+import {
+  useState,
+  useEffect,
+  useMemo,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import { createRoot } from "react-dom/client";
 import {
   Plus,
@@ -18,26 +24,37 @@ import {
   ArrowUpRight,
   CalendarClock,
   Heart,
+  RotateCcw,
 } from "lucide-react";
 import {
   LIMITS,
+  PLANNER_DEFAULTS,
   add,
   daily,
+  defaultPlan,
+  defaultPlannerState,
   fmt,
   initial,
+  isValidPlan,
+  loadPlannerState,
   localDay,
   loss,
   num,
+  plansEqual,
   readyOn,
   roastOrder,
   schema,
+  serializePlannerState,
+  seriesEqual,
   simulate,
   stock,
   sum,
   updatePlan,
+  validatePlan,
   weight,
   weightParts,
   type Plan,
+  type PlannerState,
   type Simulation,
   type State,
 } from "./model";
@@ -54,6 +71,7 @@ const exitDemoUrl = (() => {
   return url.pathname + url.search;
 })();
 const key = "roastbook-v1";
+const plannerKey = "roastbook-planner-v1";
 const pages = ["Overview", "Planner", "Roast log", "Green beans"];
 const routes = ["overview", "planner", "roast-log", "green-beans"];
 const pageNumber = () => Math.max(0, routes.indexOf(location.hash.slice(1)));
@@ -66,6 +84,14 @@ function load() {
   } catch {
     loadError = true;
     return initial();
+  }
+}
+function loadPlanner(s: State, today: string): PlannerState {
+  if (demo) return loadPlannerState(s, today);
+  try {
+    return loadPlannerState(s, today, localStorage.getItem(plannerKey));
+  } catch {
+    return loadPlannerState(s, today);
   }
 }
 type View = {
@@ -209,10 +235,14 @@ function Ledger({
                 <td>
                   {r.profile} · {r.level}
                 </td>
-                <td>
-                  {weight(r.green, s.unit)} → {weight(r.out, s.unit)}
+                <td title={r.estimated ? "Estimated roasted weight" : undefined}>
+                  {weight(r.green, s.unit)} → {r.estimated ? "~" : ""}
+                  {weight(r.out, s.unit)}
                 </td>
-                <td>{loss(r).toFixed(2)}%</td>
+                <td title={r.estimated ? "Estimated weight loss" : undefined}>
+                  {r.estimated ? "~" : ""}
+                  {loss(r).toFixed(2)}%
+                </td>
                 <td>{fmt(readyOn(r))}</td>
                 <td>
                   <span className={"status " + status}>{status}</span>
@@ -237,15 +267,12 @@ function Ledger({
 }
 function GettingStarted({
   s,
-  today,
   open,
 }: {
   s: State;
-  today: string;
   open: (p: Panel) => void;
 }) {
-  const defaultPlan = useMemo(() => initial(today).plan, [today]);
-  const planDone = JSON.stringify(s.plan) !== JSON.stringify(defaultPlan);
+  const planDone = !plansEqual(s.plan, defaultPlan(s.lots[0].id));
   const beansDone =
     s.lots.some((l) => l.opening !== null) || s.deliveries.length > 0;
   const steps = [
@@ -361,10 +388,19 @@ function Overview(props: View & { showGuide?: boolean }) {
                 {use ? num(sim.total / use) : "∞"} <em>days</em>
               </b>
             </a>
-            <button onClick={() => open({ kind: "plan" })}>
+            <button
+              onClick={() => open({ kind: "plan" })}
+              title={
+                s.plan.consumptionMode === "weekly"
+                  ? "Average daily consumption across the week"
+                  : undefined
+              }
+            >
               <span>
                 <Coffee />
-                Daily use
+                {s.plan.consumptionMode === "weekly"
+                  ? "Daily avg"
+                  : "Daily use"}
               </span>
               <b>
                 {dailyParts.value} <em>{dailyParts.unit}</em>
@@ -395,7 +431,7 @@ function Overview(props: View & { showGuide?: boolean }) {
         </div>
         <Branch />
       </section>
-      {showGuide && <GettingStarted s={s} today={today} open={open} />}
+      {showGuide && <GettingStarted s={s} open={open} />}
       <div className="split">
         <Forecast sim={sim} unit={s.unit} edit={() => open({ kind: "plan" })} />
         <Schedule s={s} sim={sim} />
@@ -528,61 +564,84 @@ function Planner({
   today,
   open,
   save,
-}: View & { save: (data: State, msg: string) => void }) {
-  const [draft, setDraft] = useState<Plan>(s.plan);
-  const valid =
-    Number.isFinite(
-      sum(draft.days) +
-        draft.green +
-        draft.loss +
-        draft.rest +
-        daily(draft) +
-        draft.lead,
-    ) &&
-    draft.green > 0 &&
-    draft.green <= LIMITS.maxBatchGreen &&
-    Number.isInteger(draft.rest) &&
-    draft.rest >= 0 &&
-    draft.rest <= LIMITS.maxRestDays &&
-    draft.loss >= 0 &&
-    draft.loss <= LIMITS.maxLossPct &&
-    Number.isInteger(draft.lead) &&
-    draft.lead >= 0 &&
-    draft.lead <= LIMITS.maxLeadDays &&
-    draft.brews.length > 0 &&
-    draft.brews.length <= LIMITS.maxBrews &&
-    draft.brews.every(
-      (n) => Number.isFinite(n) && n >= 0 && n <= LIMITS.maxBrewGrams,
-    ) &&
-    draft.days.every(
-      (n) => Number.isInteger(n) && n >= 0 && n <= LIMITS.maxBatchesPerDay,
-    );
-  const sim = useMemo(
-    () => simulate(updatePlan(s, valid ? draft : s.plan, today), today, 60),
-    [draft, s, today, valid],
+  planner,
+  setPlanner,
+  lastValidPlan,
+  resetPlanner,
+}: View & {
+  save: (data: State, msg: string) => void;
+  planner: PlannerState;
+  setPlanner: Dispatch<SetStateAction<PlannerState>>;
+  lastValidPlan: Plan;
+  resetPlanner: () => void;
+}) {
+  const draft = s.lots.some((l) => l.id === planner.draft.lot)
+    ? planner.draft
+    : { ...planner.draft, lot: s.plan.lot };
+  const setDraft = (next: Plan) =>
+    setPlanner((prev) => ({ ...prev, draft: next }));
+  const validation = useMemo(
+    () => validatePlan(draft, s.unit),
+    [draft, s.unit],
   );
-  const dirty = JSON.stringify(draft) !== JSON.stringify(s.plan);
-  const [limit, setLimit] = useState(14);
-  const [customDay, setDay] = useState(today);
-  const [customCount, setCount] = useState(0);
+  const valid = validation.valid;
+  const fallbackPlan = s.lots.some((l) => l.id === lastValidPlan.lot)
+    ? lastValidPlan
+    : { ...lastValidPlan, lot: s.plan.lot };
+  const previewPlan = valid ? draft : fallbackPlan;
+  const sim = useMemo(
+    () => simulate(updatePlan(s, previewPlan, today), today, 60),
+    [previewPlan, s, today],
+  );
+  const dirty = !plansEqual(draft, s.plan);
+  const defaults = defaultPlan(s.lots[0].id);
+  const isDefault =
+    plansEqual(draft, defaults) &&
+    planner.range === PLANNER_DEFAULTS.range &&
+    planner.limit === PLANNER_DEFAULTS.limit &&
+    planner.customDay === today &&
+    planner.customCount === PLANNER_DEFAULTS.customCount &&
+    seriesEqual(planner.series, PLANNER_DEFAULTS.series);
+  const { range, limit, customDay, customCount, series } = planner;
+  const maxOverrideDay = add(today, 365);
+  const badCustomDay =
+    !customDay || customDay < today || customDay > maxOverrideDay;
+  const badCustomCount =
+    !Number.isInteger(customCount) ||
+    customCount < 0 ||
+    customCount > LIMITS.maxBatchesPerDay;
   function override(date: string, count?: number) {
-    const overrides = { ...draft.overrides };
-    if (count === undefined) delete overrides[date];
-    else overrides[date] = count;
-    setDraft({ ...draft, overrides });
+    setPlanner((prev) => {
+      const overrides = { ...prev.draft.overrides };
+      if (count === undefined) delete overrides[date];
+      else overrides[date] = count;
+      return { ...prev, draft: { ...prev.draft, overrides } };
+    });
   }
   return (
     <>
       <div className="pagehead heading">
         <h1>Planner</h1>
-        <button className="outline" onClick={() => open({ kind: "use" })}>
-          <Coffee />
-          Log consumption
-        </button>
+        <div className="row">
+          <button
+            type="button"
+            className="outline"
+            onClick={resetPlanner}
+            disabled={isDefault}
+          >
+            <RotateCcw />
+            Reset to default
+          </button>
+          <button className="outline" onClick={() => open({ kind: "use" })}>
+            <Coffee />
+            Log consumption
+          </button>
+        </div>
       </div>
       <div className="plan-grid">
         <form
           className="box"
+          noValidate
           onSubmit={(e) => {
             e.preventDefault();
             if (valid) save(updatePlan(s, draft, today), "Plan saved");
@@ -592,11 +651,14 @@ function Planner({
             <h2>Weekly plan</h2>
             <SlidersHorizontal size={19} />
           </div>
-          <PlanFields p={draft} set={setDraft} s={s} />
+          <PlanFields p={draft} set={setDraft} s={s} validation={validation} />
           <details
             className="exceptions"
             open={
-              Object.keys(draft.overrides).some((d) => d >= today) || undefined
+              Object.keys(draft.overrides).some((d) => d >= today) ||
+              customDay !== today ||
+              customCount !== PLANNER_DEFAULTS.customCount ||
+              undefined
             }
           >
             <summary>One-off changes</summary>
@@ -610,32 +672,51 @@ function Planner({
                   type="date"
                   value={customDay}
                   min={today}
-                  max={add(today, 365)}
-                  onChange={(e) => setDay(e.target.value)}
+                  max={maxOverrideDay}
+                  aria-invalid={badCustomDay || undefined}
+                  onChange={(e) =>
+                    setPlanner((prev) => ({
+                      ...prev,
+                      customDay: e.target.value,
+                    }))
+                  }
                 />
               </label>
               <label>
                 Batches
                 <input
                   type="number"
-                  min="0"
+                  min={0}
                   max={LIMITS.maxBatchesPerDay}
+                  step={1}
+                  aria-invalid={badCustomCount || undefined}
                   value={Number.isNaN(customCount) ? "" : customCount}
-                  onChange={(e) => setCount(e.target.valueAsNumber)}
+                  onChange={(e) =>
+                    setPlanner((prev) => ({
+                      ...prev,
+                      customCount: e.target.valueAsNumber,
+                    }))
+                  }
                 />
               </label>
             </div>
+            {(badCustomDay || badCustomCount) && (
+              <div className="field-errors compact" role="alert">
+                {badCustomDay && (
+                  <p>Choose a date from today up to 365 days ahead.</p>
+                )}
+                {badCustomCount && (
+                  <p>
+                    Batches must be a whole number from 0 to{" "}
+                    {LIMITS.maxBatchesPerDay}.
+                  </p>
+                )}
+              </div>
+            )}
             <button
               type="button"
               className="outline"
-              disabled={
-                !customDay ||
-                customDay < today ||
-                customDay > add(today, 365) ||
-                !Number.isInteger(customCount) ||
-                customCount < 0 ||
-                customCount > LIMITS.maxBatchesPerDay
-              }
+              disabled={badCustomDay || badCustomCount}
               onClick={() => override(customDay, customCount)}
             >
               Apply to preview
@@ -665,7 +746,7 @@ function Planner({
               onClick={() => setDraft(s.plan)}
               disabled={!dirty}
             >
-              Reset
+              Revert
             </button>
             <button className="primary" disabled={!dirty || !valid}>
               Save plan
@@ -673,10 +754,26 @@ function Planner({
           </footer>
         </form>
         <div>
-          <Forecast sim={sim} unit={s.unit} />
+          <Forecast
+            sim={sim}
+            unit={s.unit}
+            notice={
+              valid ? undefined : "Preview paused — fix highlighted fields"
+            }
+            range={range}
+            onRangeChange={(next) =>
+              setPlanner((prev) => ({ ...prev, range: next }))
+            }
+            series={series}
+            onSeriesChange={(next) =>
+              setPlanner((prev) => ({ ...prev, series: next }))
+            }
+          />
           <div className="heading daily">
             <h2>Daily balance</h2>
-            <span className="mono">{dirty ? "Preview" : "Saved plan"}</span>
+            <span className={"mono" + (!valid ? " danger" : "")}>
+              {!valid ? "Preview paused" : dirty ? "Preview" : "Saved plan"}
+            </span>
           </div>
           <p className="hint">
             Day-end forecast, oldest ready batches first. Use Log consumption to
@@ -710,6 +807,12 @@ function Planner({
                         >
                           Today <Pencil />
                         </button>
+                      ) : previewPlan.consumptionMode === "weekly" ? (
+                        fmt(d.date, {
+                          weekday: "short",
+                          month: "short",
+                          day: "numeric",
+                        })
                       ) : (
                         fmt(d.date)
                       )}
@@ -735,7 +838,12 @@ function Planner({
           </div>
           <button
             className="link more"
-            onClick={() => setLimit(limit === 14 ? 60 : 14)}
+            onClick={() =>
+              setPlanner((prev) => ({
+                ...prev,
+                limit: prev.limit === 14 ? 60 : 14,
+              }))
+            }
           >
             {limit === 14 ? "Show 60 days" : "Show 14 days"} <ArrowRight />
           </button>
@@ -747,6 +855,12 @@ function Planner({
 function App() {
   const [s, set] = useState(load);
   const [today, setToday] = useState(() => localDay());
+  const [planner, setPlanner] = useState<PlannerState>(() =>
+    loadPlanner(s, today),
+  );
+  const [lastValidPlan, setLastValidPlan] = useState<Plan>(() =>
+    isValidPlan(planner.draft) ? planner.draft : s.plan,
+  );
   const [page, setPage] = useState(pageNumber);
   const [panel, open] = useState<Panel | null>(null);
   const [notice, setNotice] = useState("");
@@ -757,6 +871,14 @@ function App() {
   );
   const sim = useMemo(() => simulate(s, today, 365), [s, today]);
   useEffect(() => {
+    if (isValidPlan(planner.draft)) {
+      const lotOk = s.lots.some((l) => l.id === planner.draft.lot);
+      setLastValidPlan(
+        lotOk ? planner.draft : { ...planner.draft, lot: s.plan.lot },
+      );
+    }
+  }, [planner.draft, s.lots, s.plan.lot]);
+  useEffect(() => {
     function navigate() {
       setPage(pageNumber());
       open(null);
@@ -766,7 +888,10 @@ function App() {
     const timer = setInterval(refresh, 30000);
     const sync = (e: StorageEvent) => {
       if (e.key === key) {
-        set(load());
+        const next = load();
+        set(next);
+        setPlanner((prev) => ({ ...prev, draft: next.plan }));
+        setLastValidPlan(next.plan);
         open(null);
       }
     };
@@ -779,11 +904,38 @@ function App() {
     };
   }, []);
   useEffect(() => {
+    setPlanner((prev) =>
+      prev.customDay && prev.customDay < today
+        ? { ...prev, customDay: today }
+        : prev,
+    );
+  }, [today]);
+  useEffect(() => {
+    if (demo || loadError) return;
+    try {
+      const serialized = serializePlannerState(planner, s.plan, today);
+      if (serialized === null) localStorage.removeItem(plannerKey);
+      else if (serialized !== undefined)
+        localStorage.setItem(plannerKey, serialized);
+    } catch {
+      // Ignore storage errors for planner settings persistence.
+    }
+  }, [planner, s.plan, today]);
+  useEffect(() => {
     if (notice) {
       const t = setTimeout(() => setNotice(""), 2800);
       return () => clearTimeout(t);
     }
   }, [notice]);
+  function resetPlanner() {
+    const next = defaultPlannerState(s, today);
+    setPlanner(next);
+    setNotice(
+      plansEqual(next.draft, s.plan)
+        ? "Planner reset to default"
+        : "Default settings loaded — save plan to apply",
+    );
+  }
   function save(next: State, msg: string) {
     try {
       if (loadError && msg !== "Backup restored") throw Error();
@@ -791,6 +943,15 @@ function App() {
       if (!demo) localStorage.setItem(key, JSON.stringify(data));
       loadError = false;
       set(data);
+      setPlanner((prev) => {
+        if (msg === "Backup restored" || !plansEqual(data.plan, s.plan)) {
+          return { ...prev, draft: data.plan };
+        }
+        if (!data.lots.some((l) => l.id === prev.draft.lot)) {
+          return { ...prev, draft: { ...prev.draft, lot: data.plan.lot } };
+        }
+        return prev;
+      });
       setError("");
       open(null);
       setNotice(demo ? "Sample updated for this session" : msg);
@@ -886,7 +1047,14 @@ function App() {
         {routes[page] === "overview" ? (
           <Overview {...props} showGuide={!demo && !s.roasts.length && !error} />
         ) : routes[page] === "planner" ? (
-          <Planner {...props} save={save} key={JSON.stringify(s.plan)} />
+          <Planner
+            {...props}
+            save={save}
+            planner={planner}
+            setPlanner={setPlanner}
+            lastValidPlan={lastValidPlan}
+            resetPlanner={resetPlanner}
+          />
         ) : routes[page] === "roast-log" ? (
           <>
             <div className="pagehead heading">
