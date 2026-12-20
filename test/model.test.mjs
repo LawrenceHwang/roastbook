@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  LIMITS,
   initial,
   stock,
   simulate,
@@ -97,7 +98,7 @@ test("changing dose keeps past estimates and actual overrides", () => {
   const s = fixture();
   s.usage[day(2)] = 0;
   s.usage[day(4)] = 10;
-  const edited = updatePlan(s, { ...s.plan, morning: 30 }, day(4));
+  const edited = updatePlan(s, { ...s.plan, brews: [30, 10] }, day(4));
   const x = simulate(edited, day(4));
   assert.equal(x.total, 135);
   assert.equal(x.days[0].ready, 135);
@@ -139,6 +140,14 @@ test("lots are separate and consumption never draws on a resting batch", () => {
 test("backup roundtrip, duplicate validation and leap day", () => {
   const s = fixture();
   assert.deepEqual(schema.parse(JSON.parse(JSON.stringify(s))), s);
+  const legacy = JSON.parse(JSON.stringify(s));
+  delete legacy.plan.brews;
+  legacy.plan.morning = 15;
+  legacy.plan.afternoon = 10;
+  assert.deepEqual(schema.parse(legacy).plan.brews, [15, 10]);
+  legacy.plan.morning = 18;
+  legacy.plan.afternoon = 0;
+  assert.deepEqual(schema.parse(legacy).plan.brews, [18]);
   s.roasts.push(s.roasts[0]);
   assert.equal(schema.safeParse(s).success, false);
   assert.equal(add("2032-02-28", 1), "2032-02-29");
@@ -163,4 +172,53 @@ test("Kaffelogic import uses the last crack marker and local calendar date", () 
   assert.equal(data.crack, 340);
   assert.equal(data.green, 100);
   assert.throws(() => parseKlog("incomplete"));
+});
+test("schema enforces reasonable limits and rejects boundary violations", () => {
+  const base = fixture();
+  const tryPlan = (patch) =>
+    schema.safeParse({ ...base, plan: { ...base.plan, ...patch } }).success;
+
+  assert.equal(tryPlan({ brews: [] }), false);
+  assert.equal(tryPlan({ brews: [0] }), true);
+  assert.equal(
+    tryPlan({ brews: Array(LIMITS.maxBrews).fill(LIMITS.maxBrewGrams) }),
+    true,
+  );
+  assert.equal(tryPlan({ brews: Array(LIMITS.maxBrews + 1).fill(15) }), false);
+  assert.equal(tryPlan({ brews: [LIMITS.maxBrewGrams + 0.1] }), false);
+  assert.equal(tryPlan({ brews: [-1] }), false);
+  assert.equal(tryPlan({ green: LIMITS.maxBatchGreen + 1 }), false);
+  assert.equal(tryPlan({ rest: 1.5 }), false);
+
+  const badLegacy = JSON.parse(JSON.stringify(base));
+  delete badLegacy.plan.brews;
+  badLegacy.plan.morning = -5;
+  badLegacy.plan.afternoon = 10;
+  assert.equal(schema.safeParse(badLegacy).success, false);
+
+  assert.equal(
+    schema.safeParse({
+      ...base,
+      usage: { [today]: LIMITS.maxDailyUsage + 1 },
+    }).success,
+    false,
+  );
+  assert.equal(
+    schema.safeParse({
+      ...base,
+      roasts: [{ ...base.roasts[0], notes: "x".repeat(LIMITS.maxNotesLength + 1) }],
+    }).success,
+    false,
+  );
+  assert.equal(
+    schema.safeParse({
+      ...base,
+      lots: [{ ...base.lots[0], opening: LIMITS.maxStock + 1 }],
+    }).success,
+    false,
+  );
+
+  const zeroUse = updatePlan(base, { ...base.plan, brews: [0] }, today);
+  assert.equal(daily(zeroUse.plan), 0);
+  assert.equal(simulate(zeroUse, today).days[0].consumed, 0);
 });

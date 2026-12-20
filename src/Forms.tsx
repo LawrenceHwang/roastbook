@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   X,
+  Plus,
   Upload,
   Download,
   Trash2,
@@ -9,6 +10,7 @@ import {
   ArrowRight,
 } from "lucide-react";
 import {
+  LIMITS,
   round,
   add,
   daily,
@@ -103,21 +105,73 @@ export function PlanFields({
   set: (p: Plan) => void;
 }) {
   const change = (id: keyof Plan) => (n: number) => set({ ...p, [id]: n });
+  const focusNext = useRef(false);
+  const lastBrew = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (focusNext.current) {
+      focusNext.current = false;
+      lastBrew.current?.focus();
+      lastBrew.current?.select();
+    }
+  }, [p.brews.length]);
+  const setBrew = (index: number, value: number) =>
+    set({ ...p, brews: p.brews.map((n, i) => (i === index ? value : n)) });
+  const addBrew = () => {
+    if (p.brews.length >= LIMITS.maxBrews) return;
+    focusNext.current = true;
+    set({ ...p, brews: [...p.brews, 0] });
+  };
+  const removeBrew = (index: number) => {
+    if (p.brews.length <= 1) return;
+    set({ ...p, brews: p.brews.filter((_, i) => i !== index) });
+  };
+  const multi = p.brews.length > 1;
   return (
     <>
-      <h3>Daily consumption</h3>
-      <div className="fields">
-        <NumberBox
-          label="First brew (g)"
-          value={p.morning}
-          onChange={change("morning")}
-        />
-        <NumberBox
-          label="Second brew (g)"
-          value={p.afternoon}
-          onChange={change("afternoon")}
-        />
+      <div className="heading subhead">
+        <h3>Daily consumption</h3>
+        <button
+          type="button"
+          className="link"
+          onClick={addBrew}
+          disabled={p.brews.length >= LIMITS.maxBrews}
+        >
+          <Plus />
+          Add brew
+        </button>
       </div>
+      <div className="fields">
+        {p.brews.map((grams, i) => (
+          <label className={multi ? "" : "wide"} key={i}>
+            <span className="field-head">
+              <span>{multi ? `Brew ${i + 1} (g)` : "Daily total (g)"}</span>
+              {multi && (
+                <button
+                  type="button"
+                  className="remove-brew"
+                  aria-label={`Remove brew ${i + 1}`}
+                  onClick={() => removeBrew(i)}
+                >
+                  <X />
+                </button>
+              )}
+            </span>
+            <input
+              ref={i === p.brews.length - 1 ? lastBrew : undefined}
+              type="number"
+              min={0}
+              max={LIMITS.maxBrewGrams}
+              step={0.1}
+              required
+              value={Number.isNaN(grams) ? "" : grams}
+              onChange={(e) => setBrew(i, e.target.valueAsNumber)}
+            />
+          </label>
+        ))}
+      </div>
+      {multi && Number.isFinite(daily(p)) && (
+        <div className="brew-total">Total: {weight(daily(p))} / day</div>
+      )}
       <h3>Roast settings</h3>
       <div className="fields">
         <Lots s={s} value={p.lot} set={(lot) => set({ ...p, lot })} />
@@ -125,19 +179,20 @@ export function PlanFields({
           label="Green per batch (g)"
           value={p.green}
           min={0.1}
+          max={LIMITS.maxBatchGreen}
           onChange={change("green")}
         />
         <NumberBox
           label="Weight loss (%)"
           value={p.loss}
-          max={99}
+          max={LIMITS.maxLossPct}
           step={0.001}
           onChange={change("loss")}
         />
         <NumberBox
           label="Rest (days)"
           min={0}
-          max={90}
+          max={LIMITS.maxRestDays}
           step={1}
           value={p.rest}
           onChange={change("rest")}
@@ -145,7 +200,7 @@ export function PlanFields({
         <NumberBox
           label="Restock lead (days)"
           min={0}
-          max={365}
+          max={LIMITS.maxLeadDays}
           step={1}
           value={p.lead}
           onChange={change("lead")}
@@ -160,7 +215,7 @@ export function PlanFields({
               <input
                 type="number"
                 min={0}
-                max={20}
+                max={LIMITS.maxBatchesPerDay}
                 step={1}
                 required
                 value={Number.isNaN(p.days[j]) ? "" : p.days[j]}
@@ -203,11 +258,15 @@ type Props = {
   save: (s: State, message: string) => void;
 };
 const parseTime = (t: string) => {
-  if (!t.trim()) return 0;
-  if (!/^\d{1,3}:[0-5]\d$/.test(t))
+  const clean = t.trim();
+  if (!clean) return 0;
+  if (!/^\d{1,3}:[0-5]\d$/.test(clean))
     throw Error("Enter times as minutes and seconds, for example 5:49.");
-  const [m, s] = t.split(":").map(Number);
-  return 60 * m + s;
+  const [m, s] = clean.split(":").map(Number);
+  const total = 60 * m + s;
+  if (total > LIMITS.maxDurationSec)
+    throw Error("Roast times must be 120:00 or less.");
+  return total;
 };
 export default function Forms({
   demo,
@@ -392,9 +451,14 @@ export default function Forms({
                 setUse(s.usage[d] ?? daily(p));
               },
               "Date",
-              s.start,
+              s.start <= today ? s.start : today,
             )}
-            <NumberBox label="Coffee used (g)" value={use} onChange={setUse} />
+            <NumberBox
+              label="Coffee used (g)"
+              value={use}
+              max={LIMITS.maxDailyUsage}
+              onChange={setUse}
+            />
           </div>
           <small>
             Ready batches are used oldest first. Any excess is counted as coffee
@@ -445,6 +509,7 @@ export default function Forms({
             <NumberBox
               label="Added weight (g)"
               min={0.1}
+              max={LIMITS.maxDelivery}
               value={entry.amount}
               onChange={(amount) => setEntry({ ...entry, amount })}
             />
@@ -511,6 +576,7 @@ export default function Forms({
             </Label>
             <NumberBox
               label="On hand now (g)"
+              max={LIMITS.maxStock}
               value={onHand}
               onChange={setOnHand}
             />
@@ -533,6 +599,8 @@ export default function Forms({
           ),
         );
       action = () => {
+        if (!lot.name.trim() || !lot.process.trim())
+          throw Error("Enter both a coffee name and process.");
         const updated = {
           ...lot,
           opening: round(onHand - stock(s, { ...lot, opening: 0 })!),
@@ -566,6 +634,7 @@ export default function Forms({
               label="Batch number"
               value={r.id}
               min={1}
+              max={LIMITS.maxBatchId}
               step={1}
               onChange={(id) => setR({ ...r, id })}
             />
@@ -574,7 +643,7 @@ export default function Forms({
             <Label label="Profile" wide>
               <input
                 required
-                maxLength={150}
+                maxLength={LIMITS.maxTextLength}
                 value={r.profile}
                 onChange={(e) => setR({ ...r, profile: e.target.value })}
               />
@@ -583,25 +652,30 @@ export default function Forms({
               label="Green weight (g)"
               value={r.green}
               min={0.1}
+              max={LIMITS.maxBatchGreen}
               onChange={(green) => setR({ ...r, green })}
             />
             <NumberBox
               label="Roasted weight (g)"
               value={r.out}
               min={0.1}
-              max={r.green || 1000000}
+              max={
+                r.green > 0
+                  ? Math.min(r.green, LIMITS.maxBatchGreen)
+                  : LIMITS.maxBatchGreen
+              }
               onChange={(out) => setR({ ...r, out })}
             />
             <NumberBox
               label="Roast level"
               value={r.level}
-              max={10}
+              max={LIMITS.maxRoastLevel}
               onChange={(level) => setR({ ...r, level })}
             />
             <NumberBox
               label="Rest (days)"
               value={r.rest}
-              max={90}
+              max={LIMITS.maxRestDays}
               step={1}
               onChange={(rest) => setR({ ...r, rest })}
             />
@@ -622,16 +696,20 @@ export default function Forms({
             <Label label="Tasting notes" wide>
               <textarea
                 rows={3}
+                maxLength={LIMITS.maxNotesLength}
                 placeholder="Sweetness, texture, finish…"
                 value={r.notes}
                 onChange={(e) => setR({ ...r, notes: e.target.value })}
               />
             </Label>
           </div>
-          {Number.isFinite(loss(r)) &&
+          {r.green > 0 &&
+            r.out > 0 &&
+            r.out <= r.green &&
+            Number.isFinite(loss(r)) &&
             r.date &&
             r.rest >= 0 &&
-            r.rest <= 90 && (
+            r.rest <= LIMITS.maxRestDays && (
               <div className="summary">
                 {num(loss(r), 2)}% loss · Ready {fmt(add(r.date, r.rest))}
               </div>
@@ -648,6 +726,9 @@ export default function Forms({
             ),
         );
       action = () => {
+        if (!r.profile.trim()) throw Error("Enter a roast profile name.");
+        if (r.out > r.green)
+          throw Error("Roasted weight cannot exceed green weight.");
         const others = s.roasts.filter((b) => b.id !== existing?.id);
         if (others.some((b) => b.id === r.id))
           throw Error("This batch number is already in the log.");

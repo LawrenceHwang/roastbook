@@ -17,8 +17,10 @@ import {
   Archive,
   ArrowUpRight,
   CalendarClock,
+  Heart,
 } from "lucide-react";
 import {
+  LIMITS,
   add,
   daily,
   fmt,
@@ -45,9 +47,14 @@ import Forms, { PlanFields, type Panel } from "./Forms";
 import "./style.css";
 
 const demo = new URLSearchParams(location.search).get("demo") === "1";
+const exitDemoUrl = (() => {
+  const url = new URL(location.href);
+  url.searchParams.delete("demo");
+  return url.pathname + url.search;
+})();
 const key = "roastbook-v1";
-const pages = ["Overview", "Roast log", "Green beans", "Planner"];
-const routes = ["overview", "roast-log", "green-beans", "planner"];
+const pages = ["Overview", "Planner", "Roast log", "Green beans"];
+const routes = ["overview", "planner", "roast-log", "green-beans"];
 const pageNumber = () => Math.max(0, routes.indexOf(location.hash.slice(1)));
 let loadError = false;
 function load() {
@@ -227,8 +234,94 @@ function Ledger({
     </section>
   );
 }
-function Overview(props: View) {
-  const { s, sim, today, open } = props;
+function GettingStarted({
+  s,
+  today,
+  open,
+}: {
+  s: State;
+  today: string;
+  open: (p: Panel) => void;
+}) {
+  const defaultPlan = useMemo(() => initial(today).plan, [today]);
+  const planDone = JSON.stringify(s.plan) !== JSON.stringify(defaultPlan);
+  const beansDone =
+    s.lots.some((l) => l.opening !== null) || s.deliveries.length > 0;
+  const steps = [
+    {
+      title: "Set your weekly plan",
+      desc: "Adjust your daily brews and roasting days.",
+      done: planDone,
+      href: "#planner",
+      action: "Open planner",
+    },
+    {
+      title: "Add your green beans",
+      desc: "Name your first lot and set stock on hand.",
+      done: beansDone,
+      onClick: () => open({ kind: "beans", lot: s.lots[0] }),
+      action: "Set stock",
+    },
+    {
+      title: "Log your first roast",
+      desc: "Record a batch or import a .klog file.",
+      done: false,
+      onClick: () => open({ kind: "roast" }),
+      action: "Log roast",
+    },
+  ];
+  const nextIndex = steps.findIndex((step) => !step.done);
+  return (
+    <section className="guide" aria-label="Getting started">
+      <div className="heading">
+        <div>
+          <h2>Get started</h2>
+          <p>Three quick steps to bring your roast forecast to life.</p>
+        </div>
+        <a className="link" href="?demo=1">
+          Explore sample journal <ArrowRight />
+        </a>
+      </div>
+      <ol className="guide-steps">
+        {steps.map((step, i) => {
+          const current = i === nextIndex;
+          return (
+            <li
+              key={step.title}
+              className={
+                "guide-step" +
+                (step.done ? " done" : current ? " next" : "")
+              }
+            >
+              <span className="step-badge" aria-hidden="true">
+                {step.done ? <Check /> : i + 1}
+              </span>
+              <div className="step-body">
+                <strong>{step.title}</strong>
+                <small>{step.desc}</small>
+                {step.href ? (
+                  <a className="link" href={step.href}>
+                    {step.action} <ArrowRight />
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    className="link"
+                    onClick={step.onClick}
+                  >
+                    {step.action} <ArrowRight />
+                  </button>
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
+}
+function Overview(props: View & { showGuide?: boolean }) {
+  const { s, sim, today, open, showGuide } = props;
   const use = daily(s.plan),
     green = sum(s.lots.map((l) => stock(s, l) ?? 0));
   return (
@@ -298,6 +391,7 @@ function Overview(props: View) {
         </div>
         <Branch />
       </section>
+      {showGuide && <GettingStarted s={s} today={today} open={open} />}
       <div className="split">
         <Forecast sim={sim} edit={() => open({ kind: "plan" })} />
         <Schedule s={s} sim={sim} />
@@ -439,11 +533,23 @@ function Planner({
         draft.lead,
     ) &&
     draft.green > 0 &&
-    draft.rest <= 90 &&
+    draft.green <= LIMITS.maxBatchGreen &&
+    Number.isInteger(draft.rest) &&
     draft.rest >= 0 &&
-    draft.loss < 100 &&
+    draft.rest <= LIMITS.maxRestDays &&
     draft.loss >= 0 &&
-    draft.days.every((n) => n >= 0 && n <= 20);
+    draft.loss <= LIMITS.maxLossPct &&
+    Number.isInteger(draft.lead) &&
+    draft.lead >= 0 &&
+    draft.lead <= LIMITS.maxLeadDays &&
+    draft.brews.length > 0 &&
+    draft.brews.length <= LIMITS.maxBrews &&
+    draft.brews.every(
+      (n) => Number.isFinite(n) && n >= 0 && n <= LIMITS.maxBrewGrams,
+    ) &&
+    draft.days.every(
+      (n) => Number.isInteger(n) && n >= 0 && n <= LIMITS.maxBatchesPerDay,
+    );
   const sim = useMemo(
     () => simulate(updatePlan(s, valid ? draft : s.plan, today), today, 60),
     [draft, s, today, valid],
@@ -497,6 +603,7 @@ function Planner({
                   type="date"
                   value={customDay}
                   min={today}
+                  max={add(today, 365)}
                   onChange={(e) => setDay(e.target.value)}
                 />
               </label>
@@ -505,7 +612,7 @@ function Planner({
                 <input
                   type="number"
                   min="0"
-                  max="20"
+                  max={LIMITS.maxBatchesPerDay}
                   value={Number.isNaN(customCount) ? "" : customCount}
                   onChange={(e) => setCount(e.target.valueAsNumber)}
                 />
@@ -517,9 +624,10 @@ function Planner({
               disabled={
                 !customDay ||
                 customDay < today ||
+                customDay > add(today, 365) ||
                 !Number.isInteger(customCount) ||
                 customCount < 0 ||
-                customCount > 20
+                customCount > LIMITS.maxBatchesPerDay
               }
               onClick={() => override(customDay, customCount)}
             >
@@ -728,24 +836,25 @@ function App() {
       </header>
       <main className="container">
         {demo && (
-          <p className="demo-banner" role="status">
-            Sample journal · Fictional data · Changes reset on reload
-          </p>
-        )}
-        {!demo && !s.roasts.length && page === 0 && !error && (
-          <p className="demo-banner">
-            Start with <a href="#green-beans">your green beans</a> or{" "}
-            <a href="?demo=1">explore the sample journal</a>.
-          </p>
+          <div className="demo-banner" role="status">
+            <span>
+              Sample journal · Fictional data · Changes reset on reload
+            </span>
+            <a className="link" href={exitDemoUrl}>
+              Exit sample <ArrowRight />
+            </a>
+          </div>
         )}
         {error && (
           <p role="alert" className="danger">
             {error}
           </p>
         )}
-        {page === 0 ? (
-          <Overview {...props} />
-        ) : page === 1 ? (
+        {routes[page] === "overview" ? (
+          <Overview {...props} showGuide={!demo && !s.roasts.length && !error} />
+        ) : routes[page] === "planner" ? (
+          <Planner {...props} save={save} key={JSON.stringify(s.plan)} />
+        ) : routes[page] === "roast-log" ? (
           <>
             <div className="pagehead heading">
               <h1>Roast log</h1>
@@ -755,13 +864,20 @@ function App() {
             </div>
             <Ledger {...props} />
           </>
-        ) : page === 2 ? (
-          <Beans {...props} />
         ) : (
-          <Planner {...props} save={save} key={JSON.stringify(s.plan)} />
+          <Beans {...props} />
         )}
         <div className="bottom">
-          <span>Roastbook · Home roasting journal</span>
+          <span className="colophon">
+            <span>Roastbook · Home roasting journal</span>
+            <span className="sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="credit">
+              Built with <Heart className="heart" aria-label="love" /> in
+              Vancouver
+            </span>
+          </span>
           <button className="link" onClick={() => open({ kind: "settings" })}>
             <Archive /> Data & backup <ArrowUpRight />
           </button>

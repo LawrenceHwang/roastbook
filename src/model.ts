@@ -1,47 +1,99 @@
 import { z } from "zod";
 
-const grams = z.number().min(0).max(1e7);
+export const LIMITS = {
+  maxBrews: 10,
+  maxBrewGrams: 500,
+  maxDailyUsage: 5000,
+  maxBatchGreen: 5000,
+  maxDelivery: 100000,
+  maxStock: 250000,
+  maxBatchesPerDay: 20,
+  maxRestDays: 90,
+  maxLeadDays: 365,
+  maxLossPct: 99,
+  maxRoastLevel: 10,
+  maxBatchId: 999999,
+  maxDurationSec: 7200,
+  maxNotesLength: 2000,
+  maxCurvePoints: 10000,
+  maxTextLength: 150,
+} as const;
+
+const finiteGrams = (max: number) => z.number().min(0).max(max);
 const day = z.iso.date().refine((s) => s >= "1900-01-01" && s < "9999-01-01");
-const text = z.string().trim().min(1).max(150);
+const text = z.string().trim().min(1).max(LIMITS.maxTextLength);
 const batch = z
   .object({
-    id: z.int().positive(),
+    id: z.int().positive().max(LIMITS.maxBatchId),
     lot: text,
     date: day,
-    green: grams.positive(),
-    out: grams.positive(),
-    rest: z.int().min(0).max(90),
+    green: finiteGrams(LIMITS.maxBatchGreen).positive(),
+    out: finiteGrams(LIMITS.maxBatchGreen).positive(),
+    rest: z.int().min(0).max(LIMITS.maxRestDays),
     profile: text,
-    level: z.number().min(0).max(10),
-    notes: z.string(),
-    duration: grams,
-    crack: grams,
-    curve: z.array(z.array(z.number()).length(3)),
+    level: z.number().min(0).max(LIMITS.maxRoastLevel),
+    notes: z.string().max(LIMITS.maxNotesLength),
+    duration: finiteGrams(LIMITS.maxDurationSec),
+    crack: finiteGrams(LIMITS.maxDurationSec),
+    curve: z
+      .array(z.array(z.number()).length(3))
+      .max(LIMITS.maxCurvePoints),
   })
   .refine((r) => r.out <= r.green && (!r.crack || r.crack < r.duration));
 const bean = z.object({
   id: text,
   name: text,
   process: text,
-  opening: z.number().nullable(),
+  opening: z
+    .number()
+    .min(-LIMITS.maxStock)
+    .max(LIMITS.maxStock)
+    .nullable(),
 });
 const delivery = z.object({
   id: text,
   lot: text,
   date: day,
-  amount: grams.positive(),
+  amount: finiteGrams(LIMITS.maxDelivery).positive(),
 });
-const plan = z.object({
-  overrides: z.record(day, z.int().min(0).max(20)).default({}),
-  lot: text,
-  days: z.array(z.int().min(0).max(20)).length(7),
-  green: grams.positive(),
-  rest: z.int().min(0).max(90),
-  loss: z.number().min(0).max(99),
-  lead: z.int().min(0).max(365),
-  morning: grams,
-  afternoon: grams,
-});
+const plan = z.preprocess(
+  (raw) => {
+    if (
+      raw &&
+      typeof raw === "object" &&
+      !("brews" in raw) &&
+      ("morning" in raw || "afternoon" in raw)
+    ) {
+      const { morning, afternoon, ...rest } = raw as Record<string, unknown>;
+      const entries = [morning, afternoon].filter((v) => v !== undefined);
+      if (
+        entries.length > 0 &&
+        entries.every(
+          (v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0,
+        )
+      ) {
+        const positive = entries.filter((v) => v > 0);
+        return { ...rest, brews: positive.length ? positive : [0] };
+      }
+    }
+    return raw;
+  },
+  z.object({
+    overrides: z
+      .record(day, z.int().min(0).max(LIMITS.maxBatchesPerDay))
+      .default({}),
+    lot: text,
+    days: z.array(z.int().min(0).max(LIMITS.maxBatchesPerDay)).length(7),
+    green: finiteGrams(LIMITS.maxBatchGreen).positive(),
+    rest: z.int().min(0).max(LIMITS.maxRestDays),
+    loss: z.number().min(0).max(LIMITS.maxLossPct),
+    lead: z.int().min(0).max(LIMITS.maxLeadDays),
+    brews: z
+      .array(finiteGrams(LIMITS.maxBrewGrams))
+      .min(1)
+      .max(LIMITS.maxBrews),
+  }),
+);
 export const schema = z
   .object({
     version: z.literal(1),
@@ -50,7 +102,7 @@ export const schema = z
     lots: z.array(bean).min(1),
     roasts: z.array(batch),
     deliveries: z.array(delivery),
-    usage: z.record(day, grams),
+    usage: z.record(day, finiteGrams(LIMITS.maxDailyUsage)),
   })
   .refine((s) => {
     const ids = new Set(s.lots.map((l) => l.id));
@@ -105,8 +157,7 @@ export const initial = (today = localDay()): State =>
     usage: {},
     plan: {
       lot: "default",
-      morning: 15,
-      afternoon: 10,
+      brews: [25],
       green: 100,
       rest: 3,
       loss: 13,
@@ -123,7 +174,7 @@ export function stock(s: State, l: Lot) {
       sum(s.roasts.filter((r) => r.lot === l.id).map((r) => r.green)),
   );
 }
-export const daily = (p: Plan) => round(p.morning + p.afternoon);
+export const daily = (p: Plan) => round(sum(p.brews));
 export const output = (p: Plan) => round(p.green * (1 - p.loss / 100));
 export const readyOn = (r: Roast) => add(r.date, r.rest);
 export const loss = (r: Roast) => 100 * (1 - r.out / r.green);
