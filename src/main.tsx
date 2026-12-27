@@ -77,16 +77,16 @@ const key = "roastbook-v1";
 const plannerKey = "roastbook-planner-v1";
 const pages = [
   "Overview",
-  "Roast log",
   "Consumption",
+  "Roast log",
   "History",
   "Planner",
   "Green beans",
 ];
 const routes = [
   "overview",
-  "roast-log",
   "consumption",
+  "roast-log",
   "history",
   "planner",
   "green-beans",
