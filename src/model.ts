@@ -812,3 +812,158 @@ export function updatePlan(s: State, nextPlan: Plan, today: string) {
   }
   return { ...s, usage, plan: normalized };
 }
+
+export const monthKey = (date: string) => date.slice(0, 7);
+
+export function shiftMonth(month: string, delta: number): string {
+  const [y, m] = month.split("-").map(Number);
+  const d = new Date(Date.UTC(y, m - 1 + delta, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+export function fmtMonth(month: string): string {
+  return dateOf(month + "-01").toLocaleDateString("en-US", {
+    month: "long",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+}
+
+/** Returns ISO dates covering complete Monday–Sunday weeks for the given YYYY-MM month. */
+export function calendarDays(month: string): string[] {
+  const [y, m] = month.split("-").map(Number);
+  const first = new Date(Date.UTC(y, m - 1, 1));
+  const last = new Date(Date.UTC(y, m, 0));
+  const startOffset = (first.getUTCDay() + 6) % 7; // Monday = 0
+  const endOffset = 6 - ((last.getUTCDay() + 6) % 7);
+  const total = startOffset + last.getUTCDate() + endOffset;
+  const startIso = new Date(Date.UTC(y, m - 1, 1 - startOffset))
+    .toISOString()
+    .slice(0, 10);
+  return Array.from({ length: total }, (_, i) => add(startIso, i));
+}
+
+export type DayHistory = {
+  date: string;
+  roasts: Roast[];
+  roastGreen: number;
+  roastOut: number;
+  hasEstimatedRoast: boolean;
+  /** Actual logged consumption in grams, or null when not logged. */
+  consumption: number | null;
+};
+
+export function summarizeDay(s: State, date: string): DayHistory {
+  const roasts = s.roasts
+    .filter((r) => r.date === date)
+    .toSorted((a, b) => a.id - b.id);
+  const roastGreen = round(sum(roasts.map((r) => r.green)));
+  const roastOut = round(sum(roasts.map((r) => r.out)));
+  const hasEstimatedRoast = roasts.some((r) => Boolean(r.estimated));
+  const consumption =
+    s.usage[date] !== undefined ? round(s.usage[date]) : null;
+  return {
+    date,
+    roasts,
+    roastGreen,
+    roastOut,
+    hasEstimatedRoast,
+    consumption,
+  };
+}
+
+export type MonthSummary = {
+  month: string;
+  roastCount: number;
+  roastDays: number;
+  totalGreen: number;
+  totalOut: number;
+  hasEstimatedRoast: boolean;
+  avgLoss: number | null;
+  loggedDays: number;
+  restDays: number;
+  totalConsumed: number;
+  avgConsumed: number | null;
+  activeDates: string[];
+};
+
+export function summarizeMonth(
+  s: State,
+  month: string,
+  today: string,
+): MonthSummary {
+  const inMonthPast = (d: string) => d.startsWith(month + "-") && d <= today;
+  const roasts = s.roasts.filter((r) => inMonthPast(r.date));
+  const roastDateSet = new Set(roasts.map((r) => r.date));
+  const totalGreen = round(sum(roasts.map((r) => r.green)));
+  const totalOut = round(sum(roasts.map((r) => r.out)));
+  const hasEstimatedRoast = roasts.some((r) => Boolean(r.estimated));
+  const avgLoss =
+    totalGreen > 0 ? round(100 * (1 - totalOut / totalGreen)) : null;
+
+  const usageDates = Object.keys(s.usage).filter(inMonthPast);
+  const totalConsumed = round(sum(usageDates.map((d) => s.usage[d])));
+  const restDays = usageDates.filter((d) => s.usage[d] === 0).length;
+  const loggedDays = usageDates.length;
+  const avgConsumed =
+    loggedDays > 0 ? round(totalConsumed / loggedDays) : null;
+
+  const activeDates = [...new Set([...roastDateSet, ...usageDates])].sort(
+    (a, b) => b.localeCompare(a),
+  );
+  return {
+    month,
+    roastCount: roasts.length,
+    roastDays: roastDateSet.size,
+    totalGreen,
+    totalOut,
+    hasEstimatedRoast,
+    avgLoss,
+    loggedDays,
+    restDays,
+    totalConsumed,
+    avgConsumed,
+    activeDates,
+  };
+}
+
+export type ConsumptionDay = {
+  date: string;
+  actual: number | null;
+  estimate: number;
+  value: number;
+};
+
+export function recentConsumptionDays(
+  s: State,
+  today: string,
+  count: number,
+): ConsumptionDay[] {
+  return Array.from({ length: count }, (_, i) => {
+    const date = add(today, -(count - 1 - i));
+    const actual = s.usage[date] !== undefined ? round(s.usage[date]) : null;
+    const estimate = dailyFor(s.plan, date);
+    return { date, actual, estimate, value: actual ?? estimate };
+  });
+}
+
+export function consumptionWindowStats(
+  s: State,
+  today: string,
+  windowDays: number,
+) {
+  const start = add(today, -(windowDays - 1));
+  const dates = Object.keys(s.usage).filter(
+    (d) => d >= start && d <= today,
+  );
+  const total = round(sum(dates.map((d) => s.usage[d])));
+  const restDays = dates.filter((d) => s.usage[d] === 0).length;
+  const loggedDays = dates.length;
+  return {
+    windowDays,
+    loggedDays,
+    restDays,
+    total,
+    avgLogged: loggedDays > 0 ? round(total / loggedDays) : null,
+  };
+}

@@ -2,6 +2,7 @@ import {
   useState,
   useEffect,
   useMemo,
+  useRef,
   type Dispatch,
   type SetStateAction,
 } from "react";
@@ -61,7 +62,9 @@ import {
 import { sampleJournal } from "./sample";
 import Branch from "./Branch";
 import { Forecast } from "./Charts";
+import Consumption from "./Consumption";
 import Forms, { PlanFields, type Panel } from "./Forms";
+import History from "./History";
 import "./style.css";
 
 const demo = new URLSearchParams(location.search).get("demo") === "1";
@@ -72,8 +75,22 @@ const exitDemoUrl = (() => {
 })();
 const key = "roastbook-v1";
 const plannerKey = "roastbook-planner-v1";
-const pages = ["Overview", "Planner", "Roast log", "Green beans"];
-const routes = ["overview", "planner", "roast-log", "green-beans"];
+const pages = [
+  "Overview",
+  "Roast log",
+  "Planner",
+  "Consumption",
+  "History",
+  "Green beans",
+];
+const routes = [
+  "overview",
+  "roast-log",
+  "planner",
+  "consumption",
+  "history",
+  "green-beans",
+];
 const pageNumber = () => Math.max(0, routes.indexOf(location.hash.slice(1)));
 let loadError = false;
 function load() {
@@ -863,6 +880,7 @@ function App() {
   );
   const [page, setPage] = useState(pageNumber);
   const [panel, open] = useState<Panel | null>(null);
+  const navRef = useRef<HTMLElement>(null);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState(
     loadError
@@ -922,6 +940,12 @@ function App() {
     }
   }, [planner, s.plan, today]);
   useEffect(() => {
+    const active = navRef.current?.querySelector<HTMLAnchorElement>(
+      'a[aria-current="page"]',
+    );
+    active?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }, [page]);
+  useEffect(() => {
     if (notice) {
       const t = setTimeout(() => setNotice(""), 2800);
       return () => clearTimeout(t);
@@ -976,7 +1000,7 @@ function App() {
             />
             Roastbook
           </a>
-          <nav>
+          <nav ref={navRef}>
             {pages.map((label, i) => (
               <a
                 href={"#" + routes[i]}
@@ -1046,15 +1070,6 @@ function App() {
         )}
         {routes[page] === "overview" ? (
           <Overview {...props} showGuide={!demo && !s.roasts.length && !error} />
-        ) : routes[page] === "planner" ? (
-          <Planner
-            {...props}
-            save={save}
-            planner={planner}
-            setPlanner={setPlanner}
-            lastValidPlan={lastValidPlan}
-            resetPlanner={resetPlanner}
-          />
         ) : routes[page] === "roast-log" ? (
           <>
             <div className="pagehead heading">
@@ -1065,6 +1080,19 @@ function App() {
             </div>
             <Ledger {...props} />
           </>
+        ) : routes[page] === "planner" ? (
+          <Planner
+            {...props}
+            save={save}
+            planner={planner}
+            setPlanner={setPlanner}
+            lastValidPlan={lastValidPlan}
+            resetPlanner={resetPlanner}
+          />
+        ) : routes[page] === "consumption" ? (
+          <Consumption s={s} today={today} open={open} save={save} />
+        ) : routes[page] === "history" ? (
+          <History s={s} sim={sim} today={today} open={open} save={save} />
         ) : (
           <Beans {...props} />
         )}
@@ -1087,7 +1115,13 @@ function App() {
       {panel && (
         <Forms
           demo={demo}
-          key={panel.kind}
+          key={
+            panel.kind +
+            ("date" in panel && panel.date ? "-" + panel.date : "") +
+            ("roast" in panel && panel.roast ? "-r" + panel.roast.id : "") +
+            ("lot" in panel && panel.lot ? "-l" + panel.lot.id : "") +
+            ("entry" in panel && panel.entry ? "-e" + panel.entry.id : "")
+          }
           panel={panel}
           {...props}
           save={save}

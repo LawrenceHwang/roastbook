@@ -32,6 +32,13 @@ import {
   weeklyNeed,
   weight,
   weightParts,
+  monthKey,
+  shiftMonth,
+  calendarDays,
+  summarizeDay,
+  summarizeMonth,
+  recentConsumptionDays,
+  consumptionWindowStats,
 } from "../src/model.ts";
 import { parseKlog } from "../src/klog.ts";
 import { sampleJournal } from "../src/sample.ts";
@@ -635,4 +642,97 @@ test("estimateRoastedWeight prioritizes profile/level, profile, lot, then plan d
   assert.equal(editingFour.loss, 13);
   assert.equal(editingFour.out, 87);
   assert.equal(editingFour.source, "matching roast");
+});
+test("calendar helpers align Monday–Sunday weeks and cross year/leap boundaries", () => {
+  assert.equal(monthKey("2026-12-27"), "2026-12");
+  assert.equal(shiftMonth("2026-01", -1), "2025-12");
+  assert.equal(shiftMonth("2026-12", 1), "2027-01");
+
+  // Feb 2027 starts on Mon Feb 1 and ends on Sun Feb 28 => exact 28 days
+  const feb2027 = calendarDays("2027-02");
+  assert.equal(feb2027.length, 28);
+  assert.equal(feb2027[0], "2027-02-01");
+  assert.equal(feb2027.at(-1), "2027-02-28");
+
+  // Feb 2028 is a leap year starting Tue Feb 1, ending Tue Feb 29 => 35 days
+  const feb2028 = calendarDays("2028-02");
+  assert.equal(feb2028.length, 35);
+  assert.equal(feb2028[0], "2028-01-31");
+  assert.equal(feb2028.at(-1), "2028-03-05");
+  assert.ok(feb2028.includes("2028-02-29"));
+});
+test("history and consumption summaries include only actual entries up to today", () => {
+  const s = fixture();
+  // today is 2030-01-07; add an older roast, a future roast (ignored by summarizeMonth), and usage entries
+  s.roasts.push(
+    {
+      ...s.roasts[0],
+      id: 3,
+      date: "2030-01-02",
+      green: 100,
+      out: 80,
+      estimated: true,
+    },
+    {
+      ...s.roasts[0],
+      id: 4,
+      date: "2030-01-12",
+      green: 100,
+      out: 90,
+    },
+  );
+  s.usage["2030-01-02"] = 30;
+  s.usage["2030-01-05"] = 0; // rest day
+  s.usage["2030-01-07"] = 20;
+  s.usage["2030-01-10"] = 99; // future, excluded from actual summaries
+  s.usage["2029-12-30"] = 25;
+
+  const dToday = summarizeDay(s, today);
+  assert.equal(dToday.roasts.length, 2);
+  assert.equal(dToday.roastGreen, 200);
+  assert.equal(dToday.roastOut, 170);
+  assert.equal(dToday.hasEstimatedRoast, false);
+  assert.equal(dToday.consumption, 20);
+
+  const dUnlogged = summarizeDay(s, "2030-01-03");
+  assert.equal(dUnlogged.roasts.length, 0);
+  assert.equal(dUnlogged.consumption, null);
+
+  const month = summarizeMonth(s, "2030-01", today);
+  assert.equal(month.roastCount, 3);
+  assert.equal(month.roastDays, 2);
+  assert.equal(month.totalGreen, 300);
+  assert.equal(month.totalOut, 250);
+  assert.equal(month.hasEstimatedRoast, true);
+  assert.equal(month.avgLoss, 16.667);
+  assert.equal(month.loggedDays, 3);
+  assert.equal(month.restDays, 1);
+  assert.equal(month.totalConsumed, 50);
+  assert.equal(month.avgConsumed, 16.667);
+  assert.deepEqual(month.activeDates, [
+    "2030-01-07",
+    "2030-01-05",
+    "2030-01-02",
+  ]);
+
+  const recent7 = recentConsumptionDays(s, today, 7);
+  assert.equal(recent7.length, 7);
+  assert.equal(recent7[0].date, "2030-01-01");
+  assert.equal(recent7[0].actual, null);
+  assert.equal(recent7[0].estimate, 25);
+  assert.equal(recent7[0].value, 25);
+  assert.equal(recent7[1].actual, 30);
+  assert.equal(recent7[4].actual, 0);
+  assert.equal(recent7[4].value, 0);
+  assert.equal(recent7[6].actual, 20);
+
+  const w7 = consumptionWindowStats(s, today, 7);
+  assert.equal(w7.loggedDays, 3);
+  assert.equal(w7.restDays, 1);
+  assert.equal(w7.total, 50);
+  assert.equal(w7.avgLogged, 16.667);
+
+  const w30 = consumptionWindowStats(s, today, 30);
+  assert.equal(w30.loggedDays, 4);
+  assert.equal(w30.total, 75);
 });

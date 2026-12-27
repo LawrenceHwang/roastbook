@@ -163,7 +163,7 @@ function WeightInput({
     />
   );
 }
-function WeightBox({
+export function WeightBox({
   label,
   value,
   unit,
@@ -480,10 +480,12 @@ export function PlanFields({
   );
 }
 export type Panel =
-  | { kind: "roast" | "details"; roast?: Roast }
+  | { kind: "roast"; roast?: Roast; date?: string }
+  | { kind: "details"; roast?: Roast }
   | { kind: "beans"; lot?: Lot }
   | { kind: "delivery"; lot?: Lot; entry?: Delivery }
-  | { kind: "use" | "settings" | "plan" };
+  | { kind: "use"; date?: string }
+  | { kind: "settings" | "plan" };
 type Props = {
   demo: boolean;
   s: State;
@@ -544,10 +546,18 @@ export default function Forms({
       lot: panel.kind === "delivery" && panel.lot ? panel.lot.id : p.lot,
     },
   );
-  const [date, setDate] = useState(today);
+  const initialDate =
+    (panel.kind === "use" || (panel.kind === "roast" && !existing)) &&
+    panel.date &&
+    panel.date <= today
+      ? panel.date
+      : today;
+  const [date, setDate] = useState(initialDate);
   const estimateFor = (d: string) =>
     /^\d{4}-\d{2}-\d{2}$/.test(d) ? dailyFor(p, d) : daily(p);
-  const [use, setUse] = useState(s.usage[today] ?? dailyFor(p, today));
+  const [use, setUse] = useState(
+    s.usage[initialDate] ?? estimateFor(initialDate),
+  );
   const [r, setR] = useState<Roast>(
     existing
       ? panel.kind === "roast" && existing.estimated
@@ -558,7 +568,7 @@ export default function Forms({
           lot: p.lot,
           green: p.green,
           out: NaN,
-          date: today,
+          date: initialDate,
           profile: s.roasts.at(-1)?.profile ?? "Standard",
           level: s.roasts.at(-1)?.level ?? 2,
           notes: "",
@@ -699,7 +709,6 @@ export default function Forms({
                 setUse(s.usage[d] ?? estimateFor(d));
               },
               "Date",
-              s.start <= today ? s.start : today,
             )}
             <WeightBox
               label="Coffee used"
@@ -710,6 +719,9 @@ export default function Forms({
             />
           </div>
           <small>
+            {date < s.start
+              ? "Before journal start date — recorded in history only. "
+              : ""}
             Ready batches are used oldest first. Any excess is counted as coffee
             from outside the log.
           </small>
