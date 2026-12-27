@@ -78,17 +78,17 @@ const plannerKey = "roastbook-planner-v1";
 const pages = [
   "Overview",
   "Roast log",
-  "Planner",
   "Consumption",
   "History",
+  "Planner",
   "Green beans",
 ];
 const routes = [
   "overview",
   "roast-log",
-  "planner",
   "consumption",
   "history",
+  "planner",
   "green-beans",
 ];
 const pageNumber = () => Math.max(0, routes.indexOf(location.hash.slice(1)));
