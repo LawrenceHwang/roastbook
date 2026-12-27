@@ -1125,6 +1125,7 @@ function App() {
           panel={panel}
           {...props}
           save={save}
+          notify={setNotice}
         />
       )}
       {notice && (

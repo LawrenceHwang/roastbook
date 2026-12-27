@@ -8,6 +8,7 @@ import {
   Pencil,
   Coffee,
   ArrowRight,
+  AlertTriangle,
 } from "lucide-react";
 import {
   LIMITS,
@@ -44,7 +45,13 @@ import {
   type Unit,
   type WeightScale,
 } from "./model";
-import { parseKlog } from "./klog";
+import {
+  analyzeKlogBatch,
+  applyKlogBatch,
+  findDuplicateRoast,
+  parseKlog,
+  type KlogImportItem,
+} from "./klog";
 import { Curve } from "./Charts";
 
 type Field = { label: string; children: ReactNode; wide?: boolean };
@@ -494,6 +501,7 @@ type Props = {
   panel: Panel;
   open: (p: Panel | null) => void;
   save: (s: State, message: string) => void;
+  notify?: (message: string) => void;
 };
 const parseTime = (t: string) => {
   const clean = t.trim();
@@ -514,6 +522,7 @@ export default function Forms({
   panel,
   open,
   save,
+  notify,
 }: Props) {
   const existing =
     panel.kind === "roast" || panel.kind === "details"
@@ -581,12 +590,35 @@ export default function Forms({
   const [crack, setCrack] = useState(r.crack ? time(r.crack) : "");
   const [end, setEnd] = useState(r.duration ? time(r.duration) : "");
   const [imported, setImported] = useState("");
+  const [batchItems, setBatchItems] = useState<KlogImportItem[] | null>(null);
+  const [batchLot, setBatchLot] = useState(p.lot);
+  const [batchRest, setBatchRest] = useState(p.rest);
+  const [overrideKeys, setOverrideKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [singleDup, setSingleDup] = useState<{
+    matchId: number;
+    reason: "id" | "match";
+  } | null>(null);
+  const [singleOverride, setSingleOverride] = useState(false);
+  const overrideAllRef = useRef<HTMLInputElement>(null);
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const d = ref.current!;
     d.showModal();
     return () => d.close();
   }, []);
+  const dupItems = batchItems
+    ? batchItems.filter((item) => item.status === "duplicate")
+    : [];
+  const overriddenDupCount = dupItems.filter((item) =>
+    overrideKeys.has(item.key),
+  ).length;
+  useEffect(() => {
+    if (!overrideAllRef.current) return;
+    overrideAllRef.current.indeterminate =
+      overriddenDupCount > 0 && overriddenDupCount < dupItems.length;
+  }, [overriddenDupCount, dupItems.length]);
   const close = () => open(null);
   const commit = (next: State, msg: string) => {
     const result = schema.safeParse(next);
@@ -620,7 +652,36 @@ export default function Forms({
         });
       } else {
         const data = parseKlog(raw);
-        setR({ ...r, ...data });
+        if (!existing) {
+          const dup = findDuplicateRoast(s, data);
+          if (dup) {
+            const prev = dup.roast;
+            const nextGreen = data.green ?? prev.green;
+            const keepOut =
+              !prev.estimated && prev.out > 0 && prev.out <= nextGreen;
+            setR({
+              ...prev,
+              ...data,
+              id: prev.id,
+              green: nextGreen,
+              out: keepOut ? prev.out : NaN,
+              lot: prev.lot,
+              rest: prev.rest,
+              notes: prev.notes,
+              date: data.date ?? prev.date,
+            });
+            setSingleDup({ matchId: prev.id, reason: dup.reason });
+            setSingleOverride(false);
+          } else {
+            setR({ ...r, ...data });
+            setSingleDup(null);
+            setSingleOverride(false);
+          }
+        } else {
+          setR({ ...r, ...data });
+        }
+        setBatchItems(null);
+        setOverrideKeys(new Set());
         setCrack(data.crack ? time(data.crack) : "");
         setEnd(time(data.duration));
         setImported(file.name);
@@ -633,6 +694,33 @@ export default function Forms({
       );
     }
   };
+  const chooseRoastFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    if (fileList.length === 1) {
+      await chooseFile(fileList[0]);
+      return;
+    }
+    setError("");
+    const files = Array.from(fileList);
+    const loaded = await Promise.all(
+      files.map(async (file) => {
+        if (file.size > 15000000) {
+          return { name: file.name, error: "File exceeds 15 MB limit." };
+        }
+        try {
+          return { name: file.name, content: await file.text() };
+        } catch {
+          return { name: file.name, error: "Could not read this file." };
+        }
+      }),
+    );
+    const items = analyzeKlogBatch(loaded, s, today);
+    setBatchItems(items);
+    setOverrideKeys(new Set());
+    setSingleDup(null);
+    setSingleOverride(false);
+    setImported("");
+  };
   const inputFile = (backup = false) =>
     demo ? null : (
       <label className="outline file">
@@ -641,8 +729,13 @@ export default function Forms({
         <input
           type="file"
           accept={backup ? ".json" : ".klog"}
+          multiple={!backup && panel.kind === "roast" && !existing}
           onChange={(e) => {
-            chooseFile(e.target.files?.[0]);
+            if (!backup && panel.kind === "roast" && !existing) {
+              chooseRoastFiles(e.target.files);
+            } else {
+              chooseFile(e.target.files?.[0]);
+            }
             e.target.value = "";
           }}
         />
@@ -677,6 +770,8 @@ export default function Forms({
   let title = "",
     body: ReactNode = null,
     submit = "",
+    submitDisabled = false,
+    submitNoValidate = false,
     remove: ReactNode = null,
     action = () => {};
   switch (panel.kind) {
@@ -882,6 +977,300 @@ export default function Forms({
       };
       break;
     case "roast": {
+      if (batchItems && !existing) {
+        const newCount = batchItems.filter((i) => i.status === "new").length;
+        const selDupCount = batchItems.filter(
+          (i) => i.status === "selection-duplicate",
+        ).length;
+        const errorCount = batchItems.filter((i) => i.status === "error").length;
+        const skippedCount =
+          dupItems.length - overriddenDupCount + selDupCount;
+        const willApplyCount = newCount + overriddenDupCount;
+        const allDupsChecked =
+          dupItems.length > 0 && overriddenDupCount === dupItems.length;
+        const dupIdsLabel = dupItems
+          .map((i) => "#" + i.matchId)
+          .join(", ");
+
+        const toggleOverride = (itemKey: string, checked: boolean) => {
+          setOverrideKeys((prev) => {
+            const next = new Set(prev);
+            if (checked) next.add(itemKey);
+            else next.delete(itemKey);
+            return next;
+          });
+        };
+        const toggleAllOverrides = (checked: boolean) => {
+          setOverrideKeys(
+            checked ? new Set(dupItems.map((i) => i.key)) : new Set(),
+          );
+        };
+
+        title = "Import roasts";
+        submit =
+          willApplyCount > 0
+            ? newCount === 0 && overriddenDupCount > 0
+              ? `Override ${overriddenDupCount} ${overriddenDupCount === 1 ? "roast" : "roasts"}`
+              : `Import ${willApplyCount} ${willApplyCount === 1 ? "roast" : "roasts"}`
+            : skippedCount > 0
+              ? "Skip & close"
+              : "Nothing to import";
+        submitDisabled = willApplyCount === 0 && skippedCount === 0;
+        submitNoValidate = willApplyCount === 0 && skippedCount > 0;
+
+        body = (
+          <>
+            <div className="row upload batch-upload">
+              {inputFile()}
+              <small>
+                {batchItems.length} files selected
+              </small>
+              <button
+                type="button"
+                className="link batch-back"
+                onClick={() => {
+                  setBatchItems(null);
+                  setOverrideKeys(new Set());
+                  setError("");
+                }}
+              >
+                Back to manual
+              </button>
+            </div>
+
+            {newCount > 0 && (
+              <div className="fields batch-defaults">
+                <Lots s={s} value={batchLot} set={setBatchLot} />
+                <NumberBox
+                  label="Rest for new roasts (days)"
+                  value={batchRest}
+                  min={0}
+                  max={LIMITS.maxRestDays}
+                  step={1}
+                  onChange={setBatchRest}
+                />
+              </div>
+            )}
+
+            {dupItems.length > 0 && (
+              <div className="dup-banner" role="alert">
+                <div className="dup-banner-head">
+                  <AlertTriangle size={16} />
+                  <strong>
+                    {dupItems.length}{" "}
+                    {dupItems.length === 1
+                      ? "duplicate detected"
+                      : "duplicates detected"}{" "}
+                    ({dupIdsLabel})
+                  </strong>
+                </div>
+                <p>
+                  Duplicates are skipped by default. Check Override to replace
+                  roaster data (date, profile, level, green weight, curve) while
+                  keeping existing lot, weighed output, rest days, and notes.
+                </p>
+                <label className="dup-check">
+                  <input
+                    ref={overrideAllRef}
+                    type="checkbox"
+                    checked={allDupsChecked}
+                    onChange={(e) => toggleAllOverrides(e.target.checked)}
+                  />
+                  <span>
+                    Override existing{" "}
+                    {dupItems.length === 1 ? "duplicate" : "duplicates"} (
+                    {dupItems.length})
+                  </span>
+                </label>
+              </div>
+            )}
+
+            <ul className="batch-list" aria-label="Selected .klog files">
+              {batchItems.map((item) => {
+                const isDup = item.status === "duplicate";
+                const isOverriding = isDup && overrideKeys.has(item.key);
+                const prev = item.matchId
+                  ? s.roasts.find((b) => b.id === item.matchId)
+                  : undefined;
+                const prevLot = prev
+                  ? s.lots.find((l) => l.id === prev.lot)
+                  : undefined;
+                const green = item.parsed?.green ?? prev?.green ?? s.plan.green;
+                const est =
+                  item.status === "new" && item.parsed
+                    ? estimateRoastedWeight(s, {
+                        lot: batchLot,
+                        profile: item.parsed.profile,
+                        level: item.parsed.level,
+                        green,
+                      })
+                    : null;
+                return (
+                  <li
+                    key={item.key}
+                    className={
+                      "batch-item " +
+                      item.status +
+                      (isOverriding ? " overriding" : "")
+                    }
+                  >
+                    <div className="batch-item-main">
+                      <div className="batch-item-top">
+                        {item.assignedId !== undefined && (
+                          <span className="mono batch-tag">
+                            #{item.assignedId}
+                          </span>
+                        )}
+                        <strong>{item.fileName}</strong>
+                        <span
+                          className={
+                            "batch-badge " +
+                            (item.status === "new"
+                              ? "new"
+                              : item.status === "error"
+                                ? "err"
+                                : isOverriding
+                                  ? "override"
+                                  : "skip")
+                          }
+                        >
+                          {item.status === "new"
+                            ? "New"
+                            : item.status === "error"
+                              ? "Error"
+                              : item.status === "selection-duplicate"
+                                ? "Skipped · in batch"
+                                : isOverriding
+                                  ? "Will override"
+                                  : "Will skip"}
+                        </span>
+                      </div>
+                      {item.status === "error" ? (
+                        <small className="danger">{item.error}</small>
+                      ) : (
+                        <>
+                          <small>
+                            {item.parsed!.date
+                              ? fmt(item.parsed!.date, { dateStyle: "medium" })
+                              : "No date (uses today)"}{" "}
+                            · {item.parsed!.profile} · {item.parsed!.level} ·{" "}
+                            {weight(green, s.unit)}
+                            {est && ` → ~${weight(est.out, s.unit)}`}
+                          </small>
+                          {item.status === "selection-duplicate" && (
+                            <small className="dup-note">
+                              Same roast as {item.duplicateOf} in this
+                              selection.
+                            </small>
+                          )}
+                          {isDup && prev && (
+                            <small className="dup-note">
+                              {item.matchReason === "match"
+                                ? `Matches existing batch #${prev.id}: `
+                                : "Existing: "}
+                              {fmt(prev.date, { dateStyle: "medium" })} ·{" "}
+                              {prevLot?.name} · {prev.profile} ·{" "}
+                              {weight(prev.green, s.unit)} →{" "}
+                              {prev.estimated ? "~" : ""}
+                              {weight(prev.out, s.unit)}
+                            </small>
+                          )}
+                        </>
+                      )}
+                    </div>
+                    {isDup && (
+                      <label className="dup-row-check">
+                        <input
+                          type="checkbox"
+                          checked={isOverriding}
+                          onChange={(e) =>
+                            toggleOverride(item.key, e.target.checked)
+                          }
+                        />
+                        <span>Override</span>
+                      </label>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+
+            <div className="summary batch-summary">
+              {[
+                newCount > 0 && `${newCount} new`,
+                overriddenDupCount > 0 && `${overriddenDupCount} override`,
+                skippedCount > 0 && `${skippedCount} skipped`,
+                errorCount > 0 && `${errorCount} invalid`,
+              ]
+                .filter(Boolean)
+                .join(" · ") || "No files ready to import"}
+            </div>
+            {newCount > 0 && (
+              <small className="batch-hint">
+                Roasted weights for new roasts are estimated (marked ~) from
+                your history or plan default. Click any saved batch later to
+                record weighed output or tasting notes.
+              </small>
+            )}
+          </>
+        );
+
+        action = () => {
+          if (willApplyCount === 0) {
+            if (skippedCount > 0) {
+              notify?.(
+                `Skipped ${skippedCount} duplicate ${skippedCount === 1 ? "roast" : "roasts"}`,
+              );
+              close();
+            }
+            return;
+          }
+          if (
+            newCount > 0 &&
+            (!Number.isInteger(batchRest) ||
+              batchRest < 0 ||
+              batchRest > LIMITS.maxRestDays)
+          ) {
+            throw Error(
+              `Rest days must be a whole number from 0 to ${LIMITS.maxRestDays}.`,
+            );
+          }
+          const result = applyKlogBatch(s, batchItems, {
+            lot: batchLot,
+            rest: batchRest,
+            today,
+            overrideKeys,
+          });
+          const msgParts: string[] = [];
+          if (result.added > 0) {
+            msgParts.push(
+              `Imported ${result.added} ${result.added === 1 ? "roast" : "roasts"}`,
+            );
+          }
+          if (result.overridden > 0) {
+            msgParts.push(
+              result.added > 0
+                ? `overrode ${result.overridden}`
+                : `Overrode ${result.overridden} ${result.overridden === 1 ? "roast" : "roasts"}`,
+            );
+          }
+          if (result.skipped > 0) {
+            msgParts.push(`skipped ${result.skipped}`);
+          }
+          commit(result.state, msgParts.join(" · ") || "Import complete");
+        };
+        break;
+      }
+
+      const activeSingleDup =
+        !existing &&
+        singleDup &&
+        (singleDup.reason === "match" || r.id === singleDup.matchId)
+          ? s.roasts.find((b) => b.id === singleDup.matchId)
+          : undefined;
+      const activeDupLot = activeSingleDup
+        ? s.lots.find((l) => l.id === activeSingleDup.lot)
+        : undefined;
       const hasGreen = r.green > 0 && r.green <= LIMITS.maxBatchGreen;
       const keepExistingEstimate =
         Boolean(existing?.estimated) &&
@@ -898,7 +1287,7 @@ export default function Forms({
               source: "kept estimate",
             }
           : estimateRoastedWeight(s, {
-              id: existing?.id,
+              id: existing?.id ?? activeSingleDup?.id,
               lot: r.lot,
               profile: r.profile,
               level: r.level,
@@ -907,7 +1296,14 @@ export default function Forms({
         : null;
       const hasOut = !Number.isNaN(r.out);
       title = existing ? "Edit roast" : "Log roast";
-      submit = existing ? "Save changes" : "Save roast";
+      submit = existing
+        ? "Save changes"
+        : activeSingleDup
+          ? singleOverride
+            ? `Replace batch #${activeSingleDup.id}`
+            : "Skip & close"
+          : "Save roast";
+      submitNoValidate = Boolean(activeSingleDup && !singleOverride);
       body = (
         <>
           <div className="row upload">
@@ -915,9 +1311,38 @@ export default function Forms({
             <small>
               {demo
                 ? "Sample only. File imports are disabled."
-                : imported || "Kaffelogic Nano 7 · optional"}
+                : imported ||
+                  (existing
+                    ? "Kaffelogic Nano 7 · optional"
+                    : "Kaffelogic Nano 7 · select one or more")}
             </small>
           </div>
+          {activeSingleDup && (
+            <div className="dup-banner" role="alert">
+              <div className="dup-banner-head">
+                <AlertTriangle size={16} />
+                <strong>
+                  Duplicate batch #{activeSingleDup.id} already exists
+                </strong>
+              </div>
+              <p>
+                Existing: {fmt(activeSingleDup.date, { dateStyle: "medium" })} ·{" "}
+                {activeDupLot?.name} · {activeSingleDup.profile} ·{" "}
+                {weight(activeSingleDup.green, s.unit)} →{" "}
+                {activeSingleDup.estimated ? "~" : ""}
+                {weight(activeSingleDup.out, s.unit)}. Skipped by default unless
+                you check Override below (or change the batch number).
+              </p>
+              <label className="dup-check">
+                <input
+                  type="checkbox"
+                  checked={singleOverride}
+                  onChange={(e) => setSingleOverride(e.target.checked)}
+                />
+                <span>Override existing batch #{activeSingleDup.id}</span>
+              </label>
+            </div>
+          )}
           <div className="fields">
             <NumberBox
               label="Batch number"
@@ -1024,6 +1449,11 @@ export default function Forms({
             ),
         );
       action = () => {
+        if (activeSingleDup && !singleOverride) {
+          notify?.(`Skipped duplicate batch #${activeSingleDup.id}`);
+          close();
+          return;
+        }
         if (!r.profile.trim()) throw Error("Enter a roast profile name.");
         if (!hasGreen) throw Error("Enter a valid green weight.");
         if (hasOut && (r.out <= 0 || r.out > LIMITS.maxBatchGreen))
@@ -1032,7 +1462,9 @@ export default function Forms({
           );
         if (hasOut && r.out > r.green)
           throw Error("Roasted weight cannot exceed green weight.");
-        const others = s.roasts.filter((b) => b.id !== existing?.id);
+        const replaceId =
+          existing?.id ?? (activeSingleDup && singleOverride ? activeSingleDup.id : undefined);
+        const others = s.roasts.filter((b) => b.id !== replaceId);
         if (others.some((b) => b.id === r.id))
           throw Error("This batch number is already in the log.");
         const { estimated: _prevEst, ...restRoast } = r;
@@ -1047,7 +1479,9 @@ export default function Forms({
           throw Error("First crack must be before roast end.");
         commit(
           { ...s, roasts: [...others, data] },
-          "Batch #" + r.id + " saved",
+          activeSingleDup && singleOverride
+            ? "Replaced batch #" + r.id
+            : "Batch #" + r.id + " saved",
         );
       };
       break;
@@ -1210,6 +1644,7 @@ export default function Forms({
   return (
     <dialog
       ref={ref}
+      className={batchItems && !existing ? "batch-dialog" : undefined}
       onCancel={close}
       onClick={(e) => {
         if (e.target === ref.current) close();
@@ -1254,7 +1689,13 @@ export default function Forms({
             >
               Cancel
             </button>
-            <button className="primary">{pending ? "Confirm" : submit}</button>
+            <button
+              className="primary"
+              disabled={!pending && submitDisabled}
+              formNoValidate={!pending && submitNoValidate}
+            >
+              {pending ? "Confirm" : submit}
+            </button>
           </footer>
         )}
       </form>

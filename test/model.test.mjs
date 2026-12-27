@@ -40,7 +40,12 @@ import {
   recentConsumptionDays,
   consumptionWindowStats,
 } from "../src/model.ts";
-import { parseKlog } from "../src/klog.ts";
+import {
+  analyzeKlogBatch,
+  applyKlogBatch,
+  findDuplicateRoast,
+  parseKlog,
+} from "../src/klog.ts";
 import { sampleJournal } from "../src/sample.ts";
 
 const today = "2030-01-07";
@@ -735,4 +740,148 @@ test("history and consumption summaries include only actual entries up to today"
   const w30 = consumptionWindowStats(s, today, 30);
   assert.equal(w30.loggedDays, 4);
   assert.equal(w30.total, 75);
+});
+function makeKlog({
+  fileName,
+  profile = "Filter Light",
+  level = 2,
+  green = 100,
+  date = "07/01/2030 12:00:00 UTC",
+  crack = 340,
+  end = 440,
+}) {
+  return [
+    fileName ? `log_file_name:${fileName}` : "",
+    `profile_short_name:${profile}`,
+    `roasting_level:${level}`,
+    `boost_load_size:${green}`,
+    `roast_date:${date}`,
+    `!first_crack:${crack}`,
+    `!roast_end:${end}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+test("multi-klog import detects journal and intra-batch duplicates, skips by default, and preserves metadata on override", () => {
+  const s = fixture();
+  s.roasts = [
+    {
+      ...s.roasts[0],
+      id: 10,
+      date: "2030-01-05",
+      profile: "Existing",
+      level: 2,
+      green: 120,
+      out: 102,
+      notes: "Keep my tasting notes",
+      duration: 450,
+      crack: 350,
+      curve: [],
+    },
+    {
+      ...s.roasts[0],
+      id: 11,
+      date: "2030-01-06",
+      profile: "Fingerprint",
+      level: 3,
+      green: 100,
+      out: 85,
+      notes: "Fingerprint match",
+      duration: 460,
+      crack: 360,
+      curve: [],
+    },
+  ];
+
+  const items = analyzeKlogBatch(
+    [
+      { name: "log0010.klog", content: makeKlog({ fileName: "log0010.klog", profile: "Updated", level: 2.5, green: 110, date: "05/01/2030 18:00:00 UTC", end: 445 }) },
+      { name: "log0010-copy.klog", content: makeKlog({ fileName: "log0010.klog", profile: "Updated", level: 2.5, green: 110, date: "05/01/2030 18:00:00 UTC", end: 445 }) },
+      { name: "renamed-fp.klog", content: makeKlog({ profile: "Fingerprint", level: 3, green: 100, date: "06/01/2030 18:00:00 UTC", crack: 360, end: 460 }) },
+      { name: "log0020.klog", content: makeKlog({ fileName: "log0020.klog", profile: "NewA", level: 2, green: 100, date: "06/01/2030 15:00:00 UTC", end: 430 }) },
+      { name: "log0020-dup.klog", content: makeKlog({ fileName: "log0020.klog", profile: "NewA", level: 2, green: 100, date: "06/01/2030 15:00:00 UTC", end: 430 }) },
+      { name: "no-id.klog", content: makeKlog({ profile: "NoId", level: 1.5, green: 100, date: "07/01/2030 15:00:00 UTC", end: 420 }) },
+      { name: "future.klog", content: makeKlog({ fileName: "log0099.klog", date: "09/01/2030 18:00:00 UTC", end: 420 }) },
+      { name: "broken.klog", content: "not a valid klog" },
+    ],
+    s,
+    today,
+  );
+
+  assert.equal(items[0].status, "duplicate");
+  assert.equal(items[0].matchId, 10);
+  assert.equal(items[0].matchReason, "id");
+  assert.equal(items[1].status, "selection-duplicate");
+  assert.equal(items[1].duplicateOf, "log0010.klog");
+  assert.equal(items[2].status, "duplicate");
+  assert.equal(items[2].matchId, 11);
+  assert.equal(items[2].matchReason, "match");
+  assert.equal(items[3].status, "new");
+  assert.equal(items[3].assignedId, 20);
+  assert.equal(items[4].status, "selection-duplicate");
+  assert.equal(items[4].duplicateOf, "log0020.klog");
+  assert.equal(items[5].status, "new");
+  assert.equal(items[5].assignedId, 12); // max existing 11 + 1, skips claimed 20
+  assert.equal(items[6].status, "error");
+  assert.match(items[6].error, /future/i);
+  assert.equal(items[7].status, "error");
+
+  // Default: skip duplicates (empty overrideKeys)
+  const skippedRun = applyKlogBatch(s, items, {
+    lot: s.plan.lot,
+    rest: 3,
+    today,
+    overrideKeys: new Set(),
+  });
+  assert.equal(skippedRun.added, 2);
+  assert.equal(skippedRun.overridden, 0);
+  assert.equal(skippedRun.skipped, 4);
+  assert.equal(skippedRun.failed, 2);
+  assert.equal(schema.safeParse(skippedRun.state).success, true);
+  assert.equal(skippedRun.state.roasts.find((r) => r.id === 10).profile, "Existing");
+  assert.equal(skippedRun.state.roasts.find((r) => r.id === 11).profile, "Fingerprint");
+  assert.ok(skippedRun.state.roasts.find((r) => r.id === 20).estimated);
+
+  // Override selected duplicate (#10) — preserves notes & weighed output when newGreen >= prev.out
+  const overrideRun = applyKlogBatch(s, items, {
+    lot: s.plan.lot,
+    rest: 4,
+    today,
+    overrideKeys: new Set([items[0].key]),
+  });
+  assert.equal(overrideRun.added, 2);
+  assert.equal(overrideRun.overridden, 1);
+  assert.equal(overrideRun.skipped, 3);
+  assert.equal(schema.safeParse(overrideRun.state).success, true);
+  const replaced = overrideRun.state.roasts.find((r) => r.id === 10);
+  assert.equal(replaced.profile, "Updated");
+  assert.equal(replaced.level, 2.5);
+  assert.equal(replaced.green, 110);
+  assert.equal(replaced.out, 102);
+  assert.equal(replaced.estimated, undefined);
+  assert.equal(replaced.notes, "Keep my tasting notes");
+  assert.equal(replaced.rest, s.roasts[0].rest);
+  assert.equal(overrideRun.state.roasts.find((r) => r.id === 11).profile, "Fingerprint");
+
+  // Single-file duplicate helper matches ID first
+  assert.equal(
+    findDuplicateRoast(s, parseKlog(makeKlog({ fileName: "log0010.klog" }))).roast.id,
+    10,
+  );
+  // Override with green smaller than previous weighed out re-estimates safely
+  const smallerItems = analyzeKlogBatch(
+    [{ name: "log0010.klog", content: makeKlog({ fileName: "log0010.klog", green: 90, date: "05/01/2030 18:00:00 UTC" }) }],
+    s,
+    today,
+  );
+  const smallerRes = applyKlogBatch(s, smallerItems, {
+    lot: s.plan.lot,
+    rest: 3,
+    today,
+    overrideKeys: new Set([smallerItems[0].key]),
+  });
+  assert.equal(schema.safeParse(smallerRes.state).success, true);
+  const reest = smallerRes.state.roasts.find((r) => r.id === 10);
+  assert.equal(reest.estimated, true);
+  assert.ok(reest.out <= reest.green);
 });

@@ -2575,3 +2575,168 @@ footer > *:nth-last-child(3) {
     gap: 4px;
   }
 }
+
+/* Batch .klog import & duplicate override UI */
+dialog.batch-dialog {
+  width: min(94vw, 680px);
+}
+.batch-upload {
+  align-items: center;
+}
+.batch-back {
+  margin-left: auto;
+  font-size: 13px;
+  color: var(--muted);
+}
+.batch-defaults {
+  margin-bottom: 16px;
+  grid-template-columns: minmax(0, 1.8fr) minmax(130px, 1fr);
+}
+.batch-defaults .wide {
+  grid-column: auto;
+}
+.dup-banner {
+  margin: 0 0 18px;
+  padding: 14px 16px;
+  background: #9a34120f;
+  border: 1px solid #9a34123d;
+  border-left: 3px solid var(--accent);
+  border-radius: 2px;
+}
+.dup-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--accent);
+  font-size: 14px;
+}
+.dup-banner p {
+  margin: 6px 0 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+form label.dup-check,
+form label.dup-row-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+form :is(.dup-check, .dup-row-check) input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.batch-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  max-height: 260px;
+  overflow-y: auto;
+  background: #faf7f0;
+}
+.batch-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+}
+.batch-item + .batch-item {
+  border-top: 1px solid var(--rule);
+}
+.batch-item.duplicate {
+  background: #9a341208;
+}
+.batch-item.duplicate.overriding {
+  background: #9a341214;
+}
+.batch-item.selection-duplicate,
+.batch-item.error {
+  background: var(--surface);
+}
+.batch-item-main {
+  min-width: 0;
+  flex: 1;
+}
+.batch-item-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+.batch-item-top strong {
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+.batch-item small {
+  margin: 3px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.batch-item small.dup-note {
+  color: #79290f;
+}
+.batch-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 2px;
+  font: 500 10.5px/1.25 var(--mono);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.batch-badge.new {
+  background: #5d694f1c;
+  color: #3d4632;
+}
+.batch-badge.skip {
+  background: var(--surface);
+  color: var(--muted);
+  border: 1px solid #c7bca9;
+}
+.batch-badge.override {
+  background: #9a34121c;
+  color: #79290f;
+  border: 1px solid #9a34124d;
+}
+.batch-badge.err {
+  background: #9a341214;
+  color: var(--accent);
+}
+.dup-row-check {
+  flex-shrink: 0;
+  padding: 4px 6px;
+}
+.batch-summary {
+  margin: 16px 0 0;
+  padding: 10px 12px;
+  font-size: 12px;
+}
+.batch-hint {
+  margin: 10px 0 0;
+  font-size: 12px;
+}
+@media (max-width: 600px) {
+  .batch-defaults {
+    grid-template-columns: 1fr;
+  }
+  .batch-item {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .dup-row-check {
+    padding: 0;
+  }
+}
